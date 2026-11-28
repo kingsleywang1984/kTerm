@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 const CAPABILITIES: &[&str] = &["status", "insertText"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -78,7 +79,7 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-pub fn discover(bundled: &Path, user: &Path, config: &Path) -> (Vec<(Manifest, PathBuf)>, Vec<String>) {
+pub fn discover(search: &[PathBuf], config: &Path) -> (Vec<(Manifest, PathBuf)>, Vec<String>) {
     let mut errors = Vec::new();
     let config: Config = match std::fs::read_to_string(config) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
@@ -95,7 +96,7 @@ pub fn discover(bundled: &Path, user: &Path, config: &Path) -> (Vec<(Manifest, P
             errors.push(format!("{id}: invalid plugin id"));
             continue;
         }
-        let Some(dir) = [user.join(id), bundled.join(id)].into_iter().find(|d| d.join("plugin.json").exists()) else {
+        let Some(dir) = search.iter().map(|root| root.join(id)).find(|d| d.join("plugin.json").exists()) else {
             errors.push(format!("{id}: plugin not found"));
             continue;
         };
@@ -121,8 +122,12 @@ pub fn allowed(manifest: &Manifest, line: &str) -> bool {
 }
 
 struct Running {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     input: Sender<String>,
+}
+
+fn exit_code(child: &Mutex<Child>) -> Option<i32> {
+    child.lock().unwrap().try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
 }
 
 fn write_loop(mut stdin: ChildStdin, messages: mpsc::Receiver<String>) {
@@ -148,7 +153,7 @@ impl PluginHost {
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
         let mut running = self.running.lock().unwrap();
-        if running.get_mut(&manifest.id).is_some_and(|p| !matches!(p.child.try_wait(), Ok(None))) {
+        if running.get(&manifest.id).is_some_and(|p| exit_code(&p.child).is_some()) {
             running.remove(&manifest.id);
         }
         if !running.contains_key(&manifest.id) {
@@ -173,25 +178,31 @@ impl PluginHost {
             .current_dir(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(|e| format!("{}: {e}", manifest.id))?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
         let (input, messages) = mpsc::channel();
         std::thread::spawn(move || write_loop(stdin, messages));
-        let (id, pid, running) = (manifest.id.clone(), child.id(), self.running.clone());
+        let child = Arc::new(Mutex::new(child));
+        let (id, watched, running) = (manifest.id.clone(), child.clone(), self.running.clone());
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 on_line(line);
             }
+            let code = loop {
+                if let Some(code) = exit_code(&watched) {
+                    break code;
+                }
+                std::thread::sleep(EXIT_POLL);
+            };
             let mut map = running.lock().unwrap();
-            if map.get(&id).is_some_and(|p| p.child.id() == pid) {
-                let mut plugin = map.remove(&id).unwrap();
-                drop(map);
-                let code = plugin.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-                on_exit(code);
+            if map.get(&id).is_some_and(|p| Arc::ptr_eq(&p.child, &watched)) {
+                map.remove(&id);
             }
+            drop(map);
+            on_exit(code);
         });
         Ok(Running { child, input })
     }
@@ -206,11 +217,12 @@ impl PluginHost {
     pub fn shutdown(&self) {
         let plugins: Vec<Running> = self.running.lock().unwrap().drain().map(|(_, p)| p).collect();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
-        for Running { mut child, input } in plugins {
+        for Running { child, input } in plugins {
             drop(input);
-            while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
-                std::thread::sleep(Duration::from_millis(20));
+            while Instant::now() < deadline && exit_code(&child).is_none() {
+                std::thread::sleep(EXIT_POLL);
             }
+            let mut child = child.lock().unwrap();
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -306,7 +318,7 @@ mod tests {
         let user_voice = write_plugin(&user, "voice", &manifest_json("voice", "user-voice", &[]));
         let config = root.path().join("config.json");
         std::fs::write(&config, r#"{"plugins":{"voice":{"enabled":true},"demo":{"enabled":false}}}"#).unwrap();
-        let (found, errors) = discover(&bundled, &user, &config);
+        let (found, errors) = discover(&[user, bundled], &config);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0.command, "user-voice");
@@ -320,7 +332,7 @@ mod tests {
         write_plugin(&bundled, "broken", "{ not json");
         let config = root.path().join("config.json");
         std::fs::write(&config, r#"{"plugins":{"broken":{"enabled":true}}}"#).unwrap();
-        let (found, errors) = discover(&bundled, &user, &config);
+        let (found, errors) = discover(&[user, bundled], &config);
         assert!(found.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("broken"), "{errors:?}");
@@ -375,6 +387,41 @@ mod tests {
             host.focus(false);
         }
         assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        host.shutdown();
+    }
+
+    fn count_processes(marker: &str) -> usize {
+        let out = std::process::Command::new("pgrep").args(["-f", marker]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+
+    #[test]
+    fn plugin_that_closes_stdout_is_still_tracked() {
+        let root = TempDir::new().unwrap();
+        let marker = format!("kterm-closed-stdout-{}", std::process::id());
+        let (m, dir) = script_plugin(root.path(), &format!("exec >&-\nexec -a {marker} sleep 30"), &[]);
+        let host = PluginHost::default();
+        host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
+        assert!(wait_until(|| count_processes(&marker) == 1));
+        std::thread::sleep(Duration::from_millis(200));
+        host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(count_processes(&marker), 1);
+        host.shutdown();
+        assert!(wait_until(|| count_processes(&marker) == 0));
+    }
+
+    #[test]
+    fn exit_code_survives_a_quick_restart() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "exit 2", &[]);
+        let host = PluginHost::default();
+        let code = Arc::new(AtomicI32::new(-1));
+        let c = code.clone();
+        host.run(&m, &dir, "toggle", |_| {}, move |exit| c.store(exit, Ordering::SeqCst)).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
+        assert!(wait_until(|| code.load(Ordering::SeqCst) == 2));
         host.shutdown();
     }
 
