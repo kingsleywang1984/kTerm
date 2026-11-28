@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.kterm.app",
   "build": {
-    "beforeDevCommand": "scripts/build-voice.sh && pnpm dev",
+    "beforeDevCommand": "scripts/build-plugins.sh && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "scripts/build-voice.sh && pnpm build",
+    "beforeBuildCommand": "scripts/build-plugins.sh && pnpm build",
     "frontendDist": "../dist"
   },
   "app": {
@@ -34,8 +34,8 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": [
-      "binaries/kterm-voice"
-    ]
+    "resources": {
+      "plugins-dist/": "plugins/"
+    }
   }
 }

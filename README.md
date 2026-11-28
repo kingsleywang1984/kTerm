@@ -6,7 +6,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 - Status bar with the active terminal's path, branch and pinned worktree
 - Read-only, syntax-highlighted diff of a worktree or branch (`⌘D`)
 - Pick or pin a worktree/branch for a terminal (`⌘G`)
-- Local voice input, mixed Chinese/English (`⌘⇧M`)
+- Plugins for optional features; the bundled voice plugin does local, mixed Chinese/English dictation (`⌘⇧M`)
 - Low memory over long uptimes: only the visible terminal holds a GPU renderer, PTY output is flow-controlled
 
 ## Build from source
@@ -19,7 +19,21 @@ pnpm install
 pnpm install:app   # builds kTerm.app and installs it to /Applications
 ```
 
-For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-tauri` and in `app/voice`.
+For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-tauri` and in `plugins/voice`.
+
+## Plugins
+
+Optional features are plugins, disabled until you enable them in `~/.config/kterm/config.json` and restart kTerm:
+
+```json
+{ "plugins": { "voice": { "enabled": true } } }
+```
+
+| Plugin | What it does |
+|---|---|
+| [voice](plugins/voice) | Local speech-to-text into the active terminal, mixed Chinese/English |
+
+To write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
 ## Shortcuts
 
@@ -34,7 +48,7 @@ For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-
 | `⌘G` | Git panel: pick a worktree or branch to pin to this terminal |
 | `⌘R` | Refresh the diff view |
 | `⌘B` | Collapse / expand the left panel |
-| `⌘⇧M` | Toggle voice input |
+| `⌘⇧M` | Toggle voice input (voice plugin) |
 | `Esc` | Close the diff view or git panel |
 
 Double-click a workspace or tab name to rename it.

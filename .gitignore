@@ -1,4 +1,4 @@
 .DS_Store
 .superpowers/
 spike/
-app/src-tauri/binaries/
+app/src-tauri/plugins-dist/
