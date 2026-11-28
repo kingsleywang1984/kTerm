@@ -14,16 +14,26 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 pub(crate) fn git_with_codes(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String, String> {
-    Ok(git_capped(dir, args, ok_codes, usize::MAX)?.unwrap_or_default())
+    let out = git_command(dir, args).output().map_err(|e| e.to_string())?;
+    if !out.status.code().is_some_and(|c| ok_codes.contains(&c)) {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-pub(crate) fn git_capped(dir: &Path, args: &[&str], ok_codes: &[i32], max: usize) -> Result<Option<String>, String> {
-    let mut child = Command::new("git")
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
         .current_dir(dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .args(["-c", "color.ui=never", "-c", "core.quotepath=off"])
-        .args(args)
+        .args(args);
+    command
+}
+
+pub(crate) fn git_capped(dir: &Path, args: &[&str], ok_codes: &[i32], max: usize) -> Result<Option<String>, String> {
+    let mut child = git_command(dir, args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

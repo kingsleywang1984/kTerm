@@ -18,10 +18,7 @@ export const tabLocation = (id: number, withGit: boolean) => invoke<TabLocation 
 export type PluginManifest = {
   id: string;
   name: string;
-  command: string;
-  args: string[];
   shortcuts: { key: string; command: string }[];
-  capabilities: string[];
 };
 
 export const pluginsList = () => invoke<{ plugins: PluginManifest[]; errors: string[] }>("plugins_list");

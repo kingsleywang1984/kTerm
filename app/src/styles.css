@@ -12,7 +12,7 @@ input.rename { width: 100%; box-sizing: border-box; font: inherit; background: v
 #sidebar { width: 200px; flex-shrink: 0; overflow: hidden; display: flex; flex-direction: column; }
 .resize-handle { width: 4px; flex-shrink: 0; cursor: col-resize; }
 .diff-body .resize-handle { background: var(--border); }
-.resize-handle:hover, .diff-body .resize-handle:hover { background: #007acc; }
+.resize-handle:hover { background: #007acc; }
 #workspaces { list-style: none; margin: 0; padding: 8px 6px; flex: 1; overflow-y: auto; }
 #workspaces li { padding: 6px 8px; border-radius: 4px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #workspaces li.active { background: var(--active); }

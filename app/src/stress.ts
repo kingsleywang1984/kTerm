@@ -25,15 +25,13 @@ function runAndWait(tab: TerminalTab, cmd: string, timeoutMs = 60000): Promise<b
       if (tail.includes(MARKER)) finish(true);
       tail = tail.slice(-MARKER.length);
     };
-    if (cmd) ptyWrite(tab.id, `${cmd}; echo __DO""NE__\r`);
+    ptyWrite(tab.id, `${cmd}; echo __DO""NE__\r`);
   });
 }
 
 async function waitReady(tab: TerminalTab): Promise<void> {
   for (let i = 0; i < 30; i++) {
-    const probe = runAndWait(tab, "", 2000);
-    ptyWrite(tab.id, `echo __DO""NE__\r`);
-    if (await probe) return;
+    if (await runAndWait(tab, ":", 2000)) return;
   }
   await mark(`ready_timeout_tab_${tab.id}`);
 }

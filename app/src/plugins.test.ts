@@ -1,14 +1,7 @@
 import { expect, test } from "vitest";
 import { bindShortcuts, exitStatus, insertSpacing, shortcutCode, stripControl } from "./plugins";
 
-const plugin = (id: string, key: string) => ({
-  id,
-  name: id,
-  command: id,
-  args: [],
-  shortcuts: [{ key, command: "toggle" }],
-  capabilities: [],
-});
+const plugin = (id: string, key: string) => ({ id, name: id, shortcuts: [{ key, command: "toggle" }] });
 
 test("shortcut codes", () => {
   expect(shortcutCode("Shift+M")).toBe("⇧KeyM");

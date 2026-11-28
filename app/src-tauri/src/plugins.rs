@@ -45,17 +45,16 @@ struct PluginConfig {
 }
 
 #[derive(Serialize)]
-struct CommandMessage<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    name: &'a str,
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ToPlugin<'a> {
+    Command { name: &'a str },
+    Focus { focused: bool },
 }
 
-#[derive(Serialize)]
-struct FocusMessage {
+#[derive(Deserialize)]
+struct FromPlugin {
     #[serde(rename = "type")]
-    kind: &'static str,
-    focused: bool,
+    kind: String,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -108,16 +107,11 @@ pub fn discover(search: &[PathBuf], config: &Path) -> (Vec<(Manifest, PathBuf)>,
     (found, errors)
 }
 
-fn message_type(line: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    value.get("type")?.as_str().map(String::from)
-}
-
 pub fn allowed(manifest: &Manifest, line: &str) -> bool {
-    match message_type(line).as_deref() {
-        Some(kind @ ("status" | "insertText")) => manifest.capabilities.iter().any(|c| c == kind),
-        Some(_) => true,
-        None => false,
+    match serde_json::from_str::<FromPlugin>(line) {
+        Ok(FromPlugin { kind }) if CAPABILITIES.contains(&kind.as_str()) => manifest.capabilities.contains(&kind),
+        Ok(_) => true,
+        Err(_) => false,
     }
 }
 
@@ -159,7 +153,7 @@ impl PluginHost {
         if !running.contains_key(&manifest.id) {
             running.insert(manifest.id.clone(), self.spawn(manifest, dir, on_line, on_exit)?);
         }
-        let message = serde_json::to_string(&CommandMessage { kind: "command", name: command }).map_err(|e| e.to_string())?;
+        let message = serde_json::to_string(&ToPlugin::Command { name: command }).map_err(|e| e.to_string())?;
         if let Some(plugin) = running.get(&manifest.id) {
             let _ = plugin.input.send(message);
         }
@@ -214,7 +208,7 @@ impl PluginHost {
     }
 
     pub fn focus(&self, focused: bool) {
-        let Ok(message) = serde_json::to_string(&FocusMessage { kind: "focus", focused }) else { return };
+        let Ok(message) = serde_json::to_string(&ToPlugin::Focus { focused }) else { return };
         for plugin in self.running.lock().unwrap().values() {
             let _ = plugin.input.send(message.clone());
         }
@@ -239,8 +233,6 @@ impl PluginHost {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
     fn wait_until(mut f: impl FnMut() -> bool) -> bool {

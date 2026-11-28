@@ -33,9 +33,10 @@ impl Segmenter {
     pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
         let mut pending = std::mem::take(&mut self.pending);
         pending.extend_from_slice(samples);
-        let mut frames = pending.chunks_exact(FRAME_LEN);
-        let emitted = frames.by_ref().filter_map(|frame| self.frame(frame)).collect();
-        self.pending = frames.remainder().to_vec();
+        let consumed = pending.len() - pending.len() % FRAME_LEN;
+        let emitted = pending[..consumed].chunks_exact(FRAME_LEN).filter_map(|frame| self.frame(frame)).collect();
+        pending.drain(..consumed);
+        self.pending = pending;
         emitted
     }
 

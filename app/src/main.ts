@@ -147,17 +147,19 @@ function showNotices(messages: string[]): void {
 
 function insertText(text: string): void {
   const terminal = visible();
-  if (!terminal || visibleId === undefined) return;
   const clean = stripControl(text);
-  if (!clean) return;
+  if (!terminal || !clean) return;
   const written = insertSpacing(clean, terminal.insertTail);
-  ptyWrite(visibleId, written).catch(() => {});
+  ptyWrite(terminal.id, written).catch(() => {});
   terminal.insertTail = !/\s$/.test(written);
 }
 
 function onPluginMessage(id: string, line: string): void {
   const message = JSON.parse(line);
-  if (message.type === "status") pluginStatus.set(id, String(message.text ?? ""));
+  if (message.type === "status") {
+    if (message.text) pluginStatus.set(id, String(message.text));
+    else pluginStatus.delete(id);
+  }
   else if (message.type === "insertText") insertText(String(message.text ?? ""));
   renderStatus();
 }
@@ -285,7 +287,7 @@ async function refreshLocation(tab: TabInfo): Promise<boolean> {
 
 async function pollLocations(): Promise<void> {
   let changed = false;
-  for (const tab of store.terminals()) changed = (await refreshLocation(tab)) || changed;
+  if (!document.hidden) for (const tab of store.terminals()) changed = (await refreshLocation(tab)) || changed;
   if (changed) render();
   setTimeout(pollLocations, LOCATION_POLL_MS);
 }

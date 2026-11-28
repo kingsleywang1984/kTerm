@@ -128,14 +128,12 @@ struct PluginList {
 }
 
 #[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct PluginMessage {
     id: String,
     line: String,
 }
 
 #[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct PluginExit {
     id: String,
     code: i32,
