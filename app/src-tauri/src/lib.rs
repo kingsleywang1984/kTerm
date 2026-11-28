@@ -1,12 +1,14 @@
 mod diff;
-mod voice;
+mod plugins;
 mod git;
 mod pty;
 
 use portable_pty::CommandBuilder;
 use diff::DiffTarget;
 use pty::PtyManager;
-use voice::VoiceManager;
+use plugins::PluginHost;
+use std::path::PathBuf;
+use tauri::Manager;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use serde::Serialize;
 use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
@@ -114,47 +116,68 @@ async fn git_targets(root: String) -> Result<Vec<git::GitTarget>, String> {
     git::list_targets(std::path::Path::new(&root))
 }
 
+struct Plugins {
+    found: Vec<(plugins::Manifest, PathBuf)>,
+    errors: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PluginList {
+    plugins: Vec<plugins::Manifest>,
+    errors: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginMessage {
+    id: String,
+    line: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginExit {
+    id: String,
+    code: i32,
+    sent_status: bool,
+}
+
 #[tauri::command]
-async fn voice_start(app: AppHandle, voice: State<'_, VoiceManager>) -> Result<(), String> {
-    let epoch = voice.epoch();
-    let progress_app = app.clone();
-    let model = tauri::async_runtime::spawn_blocking(move || {
-        voice::ensure_model(|percent| {
-            let _ = progress_app.emit("voice-download", percent);
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    let sidecar = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("kterm-voice");
-    let (events, exits) = (app.clone(), app);
-    voice.start(
-        epoch,
-        &sidecar,
-        &[model.to_string_lossy().into_owned()],
+fn plugins_list(plugins: State<Plugins>) -> PluginList {
+    PluginList { plugins: plugins.found.iter().map(|(m, _)| m.clone()).collect(), errors: plugins.errors.clone() }
+}
+
+#[tauri::command]
+fn plugin_command(id: String, name: String, app: AppHandle, plugins: State<Plugins>, host: State<PluginHost>) -> Result<(), String> {
+    let (manifest, dir) = plugins.found.iter().find(|(m, _)| m.id == id).ok_or("unknown plugin")?;
+    let (lines, exits, filter) = (app.clone(), app, manifest.clone());
+    let (line_id, exit_id) = (id.clone(), id);
+    host.run(
+        manifest,
+        dir,
+        &name,
         move |line| {
-            let _ = events.emit("voice", line);
-        },
-        move |expected| {
-            if !expected {
-                let _ = exits.emit("voice", r#"{"event":"error","message":"voice process exited"}"#);
+            if plugins::allowed(&filter, &line) {
+                let _ = lines.emit("plugin-message", PluginMessage { id: line_id.clone(), line });
             }
+        },
+        move |code, sent_status| {
+            let _ = exits.emit("plugin-exit", PluginExit { id: exit_id, code, sent_status });
         },
     )
 }
 
 #[tauri::command]
-fn voice_stop(voice: State<VoiceManager>) {
-    voice.stop();
+fn plugin_focus(focused: bool, host: State<PluginHost>) {
+    host.focus(focused);
 }
 
-#[tauri::command]
-fn voice_pause(voice: State<VoiceManager>) {
-    voice.pause();
-}
-
-#[tauri::command]
-fn voice_resume(voice: State<VoiceManager>) {
-    voice.resume();
+fn discover_plugins(app: &AppHandle) -> Plugins {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    let bundled = app.path().resource_dir().map(|d| d.join("plugins")).unwrap_or_default();
+    let user = home.join("Library/Application Support/kterm/plugins");
+    let (found, errors) = plugins::discover(&bundled, &user, &home.join(".config/kterm/config.json"));
+    Plugins { found, errors }
 }
 
 #[tauri::command]
@@ -199,10 +222,19 @@ pub fn run() {
     tauri::Builder::default()
         .menu(app_menu)
         .manage(PtyManager::default())
-        .manage(VoiceManager::default())
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, voice_start, voice_stop, voice_pause, voice_resume, stress_mode, mark])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .manage(PluginHost::default())
+        .setup(|app| {
+            app.manage(discover_plugins(app.handle()));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, plugins_list, plugin_command, plugin_focus, stress_mode, mark])
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                app.state::<PluginHost>().shutdown();
+            }
+        });
 }
 
 #[cfg(test)]
