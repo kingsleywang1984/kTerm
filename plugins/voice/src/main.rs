@@ -1,0 +1,141 @@
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
+use kterm_voice::{ensure_model, status_text, to_16k, Input, Output, Recognizer, Segmenter, State};
+use std::io::BufRead;
+use std::sync::mpsc::{self, SyncSender};
+
+const QUEUE_CHUNKS: usize = 256;
+
+enum Message {
+    Audio(Vec<f32>),
+    Input(Input),
+    Loaded(Result<Recognizer, String>),
+    Eof,
+}
+
+fn emit(output: Output) {
+    println!("{}", output.to_line());
+}
+
+fn status(state: State, detail: &str) {
+    emit(Output::Status(status_text(state, detail)));
+}
+
+fn finish() -> ! {
+    emit(Output::Status(String::new()));
+    std::process::exit(0);
+}
+
+fn fail(message: String) -> ! {
+    status(State::Error, &message);
+    std::process::exit(1);
+}
+
+fn build<T>(device: &cpal::Device, config: StreamConfig, tx: SyncSender<Message>) -> Result<Stream, cpal::Error>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let (channels, rate) = (config.channels, config.sample_rate);
+    device.build_input_stream(
+        config,
+        move |data: &[T], _: &_| {
+            let floats: Vec<f32> = data.iter().map(|s| s.to_sample::<f32>()).collect();
+            let _ = tx.try_send(Message::Audio(to_16k(&floats, channels, rate)));
+        },
+        |e| eprintln!("audio error: {e}"),
+        None,
+    )
+}
+
+fn open_stream(tx: SyncSender<Message>) -> Result<Stream, String> {
+    let device = cpal::default_host().default_input_device().ok_or("no microphone found")?;
+    let supported = device.default_input_config().map_err(|e| e.to_string())?;
+    let config = supported.config();
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => build::<f32>(&device, config, tx),
+        SampleFormat::I16 => build::<i16>(&device, config, tx),
+        other => return Err(format!("unsupported sample format {other:?}")),
+    }
+    .map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok(stream)
+}
+
+fn load(tx: SyncSender<Message>) {
+    std::thread::spawn(move || {
+        let result = ensure_model(|percent| status(State::Downloading, &format!("{percent}%"))).and_then(|model| {
+            status(State::Loading, "");
+            Recognizer::load(&model)
+        });
+        let _ = tx.send(Message::Loaded(result));
+    });
+}
+
+fn main() {
+    let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
+    let inputs = tx.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            if let Some(input) = Input::parse(&line) {
+                let _ = inputs.send(Message::Input(input));
+            }
+        }
+        let _ = inputs.send(Message::Eof);
+    });
+
+    let mut active = false;
+    let mut focused = true;
+    let mut recognizer: Option<Recognizer> = None;
+    let mut stream: Option<Stream> = None;
+    let mut segmenter = Segmenter::new();
+
+    for message in rx {
+        match message {
+            Message::Input(Input::Command(name)) if name == "toggle" => {
+                if active {
+                    finish();
+                }
+                active = true;
+                load(tx.clone());
+            }
+            Message::Input(Input::Command(_)) => {}
+            Message::Input(Input::Focus(now)) => {
+                focused = now;
+                if recognizer.is_none() {
+                    continue;
+                }
+                if !focused && stream.is_some() {
+                    stream = None;
+                    segmenter = Segmenter::new();
+                    status(State::Paused, "");
+                } else if focused && stream.is_none() {
+                    stream = Some(open_stream(tx.clone()).unwrap_or_else(|e| fail(e)));
+                    status(State::Listening, "");
+                }
+            }
+            Message::Loaded(result) => {
+                recognizer = Some(result.unwrap_or_else(|e| fail(e)));
+                if focused {
+                    stream = Some(open_stream(tx.clone()).unwrap_or_else(|e| fail(e)));
+                    status(State::Listening, "");
+                } else {
+                    status(State::Paused, "");
+                }
+            }
+            Message::Audio(samples) => {
+                let (Some(recognizer), Some(_)) = (recognizer.as_mut(), stream.as_ref()) else { continue };
+                for utterance in segmenter.push(&samples) {
+                    status(State::Transcribing, "");
+                    match recognizer.transcribe(&utterance) {
+                        Ok(Some(text)) => emit(Output::InsertText(text)),
+                        Ok(None) => {}
+                        Err(e) => eprintln!("transcription failed: {e}"),
+                    }
+                    status(State::Listening, "");
+                }
+            }
+            Message::Eof => finish(),
+        }
+    }
+}
