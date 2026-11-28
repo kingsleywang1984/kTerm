@@ -5,7 +5,7 @@ mkdir -p "$OUT"; : > "$MARKS"; : > "$LOG"
 webkit_pids() { pgrep -f "com.apple.WebKit\." | sort; }
 fp() { footprint "$1" 2>/dev/null | grep -o "Footprint: [0-9.]* [KMG]B" | awk '{v=$2; if($3=="KB")v/=1024; if($3=="GB")v*=1024; printf "%.0f", v}'; }
 BEFORE=$(webkit_pids)
-K_SHELL_STRESS=1 K_SHELL_MARKS="$MARKS" "$APP" >/dev/null 2>&1 &
+KTERM_STRESS=1 KTERM_MARKS="$MARKS" "$APP" >/dev/null 2>&1 &
 APP_PID=$!
 sleep 6
 NEW=$(comm -13 <(echo "$BEFORE") <(webkit_pids))

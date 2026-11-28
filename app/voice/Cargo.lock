@@ -482,7 +482,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kshell-voice"
+name = "kterm-voice"
 version = "0.1.0"
 dependencies = [
  "cpal",

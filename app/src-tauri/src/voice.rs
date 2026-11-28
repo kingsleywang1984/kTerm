@@ -20,7 +20,7 @@ pub fn ensure_model(progress: impl Fn(u8)) -> Result<PathBuf, String> {
 
 fn models_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join("Library/Application Support/k-shell/models")
+    PathBuf::from(home).join("Library/Application Support/kterm/models")
 }
 
 fn part_path(path: &Path) -> PathBuf {

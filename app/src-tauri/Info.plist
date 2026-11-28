@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
   <key>NSMicrophoneUsageDescription</key>
-  <string>k-shell uses the microphone for voice input.</string>
+  <string>kTerm uses the microphone for voice input.</string>
 </dict>
 </plist>
