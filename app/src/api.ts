@@ -15,6 +15,10 @@ export const ptyKillAll = () => invoke<void>("pty_kill_all");
 export const ptyAck = (id: number, bytes: number) => invoke<void>("pty_ack", { id, bytes });
 export const pinStatus = (target: DiffTarget) => invoke<{ branch: string | null } | null>("pin_status", { target });
 export const tabLocation = (id: number, withGit: boolean) => invoke<TabLocation | null>("tab_location", { id, withGit });
+export const voiceStart = () => invoke<void>("voice_start");
+export const voiceStop = () => invoke<void>("voice_stop");
+export const voicePause = () => invoke<void>("voice_pause");
+export const voiceResume = () => invoke<void>("voice_resume");
 export const stressMode = () => invoke<boolean>("stress_mode");
 export const mark = (label: string) => invoke<void>("mark", { label });
 

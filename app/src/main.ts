@@ -1,7 +1,18 @@
 import "@xterm/xterm/css/xterm.css";
 import { listen } from "@tauri-apps/api/event";
 import { homeDir } from "@tauri-apps/api/path";
-import { DiffTarget, pinStatus, ptyKillAll, stressMode, tabLocation } from "./api";
+import {
+  DiffTarget,
+  pinStatus,
+  ptyKillAll,
+  ptyWrite,
+  stressMode,
+  tabLocation,
+  voicePause,
+  voiceResume,
+  voiceStart,
+  voiceStop,
+} from "./api";
 import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
 import { CollapsiblePanel } from "./resizer";
@@ -10,6 +21,7 @@ import { StatusBar } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
+import { VoiceState, dictationText, voiceLabel } from "./voice";
 import { Workspace, WorkspaceStore } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
@@ -35,6 +47,8 @@ const tabBar = new TabBar(document.getElementById("tabbar")!, {
 const statusBar = new StatusBar(document.getElementById("statusbar")!);
 let visibleId: number | undefined;
 let openToken = 0;
+let voiceState: VoiceState = "off";
+let voiceDetail = "";
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -90,7 +104,46 @@ function render(): void {
   if (!diffView && !gitPanel && !(document.activeElement instanceof HTMLInputElement)) visible()?.focus();
   sidebar.setActive(ws?.id);
   tabBar.render(ws);
-  statusBar.render(tab);
+  statusBar.render(tab, voiceLabel(voiceState, voiceDetail));
+}
+
+function setVoice(state: VoiceState, detail = ""): void {
+  voiceState = state;
+  voiceDetail = detail;
+  statusBar.render(store.activeTerminal(), voiceLabel(voiceState, voiceDetail));
+}
+
+function voiceOn(): boolean {
+  return voiceState !== "off" && voiceState !== "error";
+}
+
+function toggleVoice(): void {
+  if (voiceOn()) {
+    voiceStop();
+    setVoice("off");
+    return;
+  }
+  setVoice("loading");
+  voiceStart().catch((e) => setVoice("error", String(e)));
+}
+
+function insertDictation(text: string): void {
+  const terminal = visible();
+  if (!terminal || visibleId === undefined) return;
+  const written = dictationText(text, terminal.dictationTail);
+  ptyWrite(visibleId, written).catch(() => {});
+  terminal.dictationTail = !/\s$/.test(written);
+}
+
+function onVoiceEvent(line: string): void {
+  if (!voiceOn()) return;
+  const event = JSON.parse(line);
+  if (event.event === "state") setVoice(event.state);
+  else if (event.event === "text") insertDictation(event.text);
+  else if (event.event === "error") {
+    voiceStop();
+    setVoice("error", event.message);
+  }
 }
 
 function activateWorkspace(id: number): void {
@@ -231,6 +284,7 @@ function onKeyDown(e: KeyboardEvent): void {
   else if (key === "KeyD" && tab) diffView ? closeDiff() : openTabDiff(tab);
   else if (key === "KeyG" && tab) gitPanel ? closeGitPanel() : openGitPanel(tab);
   else if (key === "KeyR" && diffView) diffView.refresh();
+  else if (key === "⇧KeyM") toggleVoice();
   else if (key === "KeyB") diffView ? diffView.toggleFiles() : sidebarPanel.toggle();
   else if (/^Digit[1-9]$/.test(key)) {
     const target = store.byIndex(Number(key.slice(5)) - 1);
@@ -246,6 +300,10 @@ const sidebarPanel = new CollapsiblePanel(document.getElementById("sidebar-handl
 new ResizeObserver(() => visible()?.fit()).observe(container);
 window.addEventListener("keydown", onKeyDown, true);
 listen<number>("pty-exit", (e) => closeTerminal(e.payload));
+listen<string>("voice", (e) => onVoiceEvent(e.payload));
+listen<number>("voice-download", (e) => voiceOn() && setVoice("downloading", `${e.payload}%`));
+window.addEventListener("blur", () => voicePause());
+window.addEventListener("focus", () => voiceResume());
 setTimeout(pollLocations, LOCATION_POLL_MS);
 homeDir()
   .then((home) => {
