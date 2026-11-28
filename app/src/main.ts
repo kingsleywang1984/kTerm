@@ -320,7 +320,9 @@ function onKeyDown(e: KeyboardEvent): void {
   else if (/^Digit[1-9]$/.test(key)) {
     const target = store.byIndex(Number(key.slice(5)) - 1);
     if (target) activateWorkspace(target.id);
-  } else if (binding) pluginCommand(binding.id, binding.command).catch((err) => showNotices([String(err)]));
+  } else if (binding) {
+    if (!e.repeat) pluginCommand(binding.id, binding.command).catch((err) => showNotices([String(err)]));
+  }
   else handled = false;
   if (handled) {
     e.preventDefault();

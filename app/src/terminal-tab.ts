@@ -25,7 +25,7 @@ export class TerminalTab {
     this.term.loadAddon(this.fitAddon);
     this.term.open(this.el);
     this.term.onData((data) => {
-      this.insertTail = false;
+      if (!data.startsWith("\x1b")) this.insertTail = false;
       ptyWrite(id, data).catch(() => {});
     });
     this.term.onResize(({ cols, rows }) => ptyResize(id, cols, rows).catch(() => {}));

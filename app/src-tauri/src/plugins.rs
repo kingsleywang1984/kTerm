@@ -188,8 +188,11 @@ impl PluginHost {
         let child = Arc::new(Mutex::new(child));
         let (id, watched, running) = (manifest.id.clone(), child.clone(), self.running.clone());
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                on_line(line);
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
+                on_line(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string());
+                buf.clear();
             }
             let code = loop {
                 if let Some(code) = exit_code(&watched) {
@@ -198,11 +201,14 @@ impl PluginHost {
                 std::thread::sleep(EXIT_POLL);
             };
             let mut map = running.lock().unwrap();
-            if map.get(&id).is_some_and(|p| Arc::ptr_eq(&p.child, &watched)) {
+            let replaced = map.get(&id).is_some_and(|p| !Arc::ptr_eq(&p.child, &watched));
+            if !replaced {
                 map.remove(&id);
             }
             drop(map);
-            on_exit(code);
+            if !replaced {
+                on_exit(code);
+            }
         });
         Ok(Running { child, input })
     }
@@ -412,7 +418,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_code_survives_a_quick_restart() {
+    fn exit_is_reported_before_a_restart() {
         let root = TempDir::new().unwrap();
         let (m, dir) = script_plugin(root.path(), "exit 2", &[]);
         let host = PluginHost::default();
@@ -422,6 +428,18 @@ mod tests {
         std::thread::sleep(Duration::from_millis(50));
         host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
         assert!(wait_until(|| code.load(Ordering::SeqCst) == 2));
+        host.shutdown();
+    }
+
+    #[test]
+    fn non_utf8_output_does_not_stop_reading() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), r#"printf '\377\n'; echo '{"type":"status","text":"ok"}'; sleep 5"#, &["status"]);
+        let host = PluginHost::default();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(wait_until(|| lines.lock().unwrap().iter().any(|l| l.contains("\"ok\""))));
         host.shutdown();
     }
 
