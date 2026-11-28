@@ -24,14 +24,19 @@ fn status(state: State, detail: &str) {
     emit(Output::Status(status_text(state, detail)));
 }
 
+fn exit_now(code: i32) -> ! {
+    let _ = std::io::stdout().flush();
+    unsafe { libc::_exit(code) }
+}
+
 fn finish() -> ! {
     emit(Output::Status(String::new()));
-    std::process::exit(0);
+    exit_now(0);
 }
 
 fn fail(message: String) -> ! {
     status(State::Error, &message);
-    std::process::exit(1);
+    exit_now(1);
 }
 
 fn build<T>(device: &cpal::Device, config: StreamConfig, tx: Sender<Message>) -> Result<Stream, cpal::Error>
