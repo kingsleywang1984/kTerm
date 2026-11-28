@@ -425,9 +425,10 @@ mod tests {
         let code = Arc::new(AtomicI32::new(-1));
         let c = code.clone();
         host.run(&m, &dir, "toggle", |_| {}, move |exit| c.store(exit, Ordering::SeqCst)).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
-        host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
         assert!(wait_until(|| code.load(Ordering::SeqCst) == 2));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
         host.shutdown();
     }
 
