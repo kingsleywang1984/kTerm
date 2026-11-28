@@ -1,0 +1,95 @@
+# Writing kTerm plugins
+
+kTerm keeps its core small (terminals, workspaces, diff review, worktrees). Optional features are plugins. This guide is the standard for writing one and for contributing it to the repository. The voice input plugin in [`plugins/voice`](../plugins/voice) is the reference implementation.
+
+## What a plugin is
+
+A plugin is a standalone executable plus a `plugin.json` manifest, in a folder named after the plugin id. kTerm starts the executable when one of its shortcuts is pressed and talks to it over stdin/stdout, one JSON object per line. Plugins can be written in any language.
+
+- A plugin that is not running uses no memory. Exiting frees everything it used.
+- A crashing plugin never affects terminals.
+- A plugin can only do what its manifest declares.
+
+## Folder layout
+
+```
+plugins/<id>/
+  plugin.json     manifest (required)
+  README.md       what it does, how to enable it (required for repo plugins)
+  Cargo.toml      optional: built with `cargo build --release`
+  <command>       or a prebuilt executable named by "command"
+```
+
+Plugins in the repo are built and copied into `kTerm.app/Contents/Resources/plugins/<id>/` by `app/scripts/build-plugins.sh`. Personal plugins can live in `~/Library/Application Support/kterm/plugins/<id>/`; a personal plugin with the same id replaces the bundled one.
+
+## Manifest
+
+```json
+{
+  "id": "voice",
+  "name": "Voice input",
+  "command": "kterm-voice",
+  "args": [],
+  "shortcuts": [{ "key": "Shift+M", "command": "toggle" }],
+  "capabilities": ["status", "insertText"]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `id` | Letters, digits, `-`, `_`. Must equal the folder name. |
+| `name` | Shown in messages. |
+| `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
+| `args` | Extra arguments, optional. |
+| `shortcuts` | `key` is added to `⌘`: optional `Alt+` and/or `Shift+`, then one letter or digit. `command` is the name sent to the plugin. |
+| `capabilities` | What the plugin may ask kTerm to do: `status`, `insertText`. |
+
+Shortcuts already used by kTerm or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
+
+## Protocol
+
+kTerm → plugin (stdin):
+
+```json
+{"type":"command","name":"toggle"}
+{"type":"focus","focused":false}
+```
+
+- `command`: a shortcut was pressed. If the plugin was not running, it is started first.
+- `focus`: the kTerm window gained or lost focus. Sent to running plugins.
+- stdin closed (EOF): kTerm is quitting. Exit promptly; kTerm kills plugins that are still running after 2 seconds.
+
+Plugin → kTerm (stdout):
+
+```json
+{"type":"status","text":"🎙 listening"}
+{"type":"insertText","text":"帮我 review 一下这个 PR"}
+```
+
+- `status` (needs `status`): replaces this plugin's text in the status bar. An empty string clears it.
+- `insertText` (needs `insertText`): typed into the active terminal as keyboard input. kTerm never adds a newline. Consecutive inserts into the same terminal are separated by one space unless the user typed in between.
+
+Unknown message types and fields are ignored on both sides, so new ones can be added without breaking existing plugins. Messages for undeclared capabilities are dropped. Write diagnostics to stderr, not stdout.
+
+## Lifecycle and exit
+
+- kTerm reads manifests and the config once at startup. Restart kTerm after changing either.
+- A plugin may exit whenever it is done (voice exits when toggled off). The next shortcut press starts it again.
+- The plugin's last status text stays visible after it exits. Exit code 0 means a normal exit. On a non-zero exit, send a status that explains the failure first (e.g. `⚠ no microphone found`); if a plugin exits non-zero without ever sending a status, kTerm shows "<name> exited".
+
+## Enabling plugins
+
+Plugins are disabled until enabled in `~/.config/kterm/config.json`:
+
+```json
+{ "plugins": { "voice": { "enabled": true } } }
+```
+
+Enabling a third-party plugin is your decision to trust it: it runs as your user.
+
+## Contributing a plugin
+
+1. Add `plugins/<id>/` with `plugin.json`, a `README.md`, and either a `Cargo.toml` or a prebuilt executable.
+2. Keep it independent of kTerm's internals; the protocol above is the only interface.
+3. Add tests for the plugin's own logic, and make sure `app/scripts/build-plugins.sh` builds it.
+4. Contributions are licensed under the repository's [LICENSE](../LICENSE) (MIT with the Commons Clause).
