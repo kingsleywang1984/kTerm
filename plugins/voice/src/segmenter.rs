@@ -54,6 +54,7 @@ impl Segmenter {
             rec.silence_run += 1;
         }
         if rec.audio.len() >= MAX_LEN {
+            self.noise_floor = self.noise_floor.max(rms);
             let mut rec = self.recording.take()?;
             rec.audio.truncate(MAX_LEN);
             return Some(rec.audio);
@@ -134,6 +135,13 @@ mod tests {
         let mut s = Segmenter::new();
         let audio = [noise(0.5, 0.001), sine(1.0, 0.3), noise(1.0, 0.001), sine(1.0, 0.3), noise(1.0, 0.001)].concat();
         assert_eq!(s.push(&audio).len(), 2);
+    }
+
+    #[test]
+    fn steady_background_noise_stops_triggering() {
+        let mut s = Segmenter::new();
+        let audio = [noise(0.5, 0.002), noise(180.0, 0.015)].concat();
+        assert!(feed(&mut s, &audio).len() <= 2);
     }
 
     #[test]
