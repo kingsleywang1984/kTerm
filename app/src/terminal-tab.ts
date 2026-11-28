@@ -10,6 +10,7 @@ export class TerminalTab {
   private webgl?: WebglAddon;
   onOutput?: (bytes: Uint8Array) => void;
   onTitle?: (title: string) => void;
+  dictationTail = false;
 
   constructor(readonly id: number, parent: HTMLElement) {
     this.el = document.createElement("div");
@@ -23,7 +24,10 @@ export class TerminalTab {
     });
     this.term.loadAddon(this.fitAddon);
     this.term.open(this.el);
-    this.term.onData((data) => ptyWrite(id, data).catch(() => {}));
+    this.term.onData((data) => {
+      this.dictationTail = false;
+      ptyWrite(id, data).catch(() => {});
+    });
     this.term.onResize(({ cols, rows }) => ptyResize(id, cols, rows).catch(() => {}));
     this.term.onTitleChange((title) => this.onTitle?.(title));
   }

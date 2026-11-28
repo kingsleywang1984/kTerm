@@ -1,10 +1,12 @@
 mod diff;
+mod voice;
 mod git;
 mod pty;
 
 use portable_pty::CommandBuilder;
 use diff::DiffTarget;
 use pty::PtyManager;
+use voice::VoiceManager;
 use tauri::ipc::{Channel, InvokeResponseBody};
 use serde::Serialize;
 use tauri::menu::{Menu, PredefinedMenuItem, Submenu};
@@ -113,6 +115,49 @@ async fn git_targets(root: String) -> Result<Vec<git::GitTarget>, String> {
 }
 
 #[tauri::command]
+async fn voice_start(app: AppHandle, voice: State<'_, VoiceManager>) -> Result<(), String> {
+    let epoch = voice.epoch();
+    let progress_app = app.clone();
+    let model = tauri::async_runtime::spawn_blocking(move || {
+        voice::ensure_model(|percent| {
+            let _ = progress_app.emit("voice-download", percent);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let sidecar = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("kshell-voice");
+    let (events, exits) = (app.clone(), app);
+    voice.start(
+        epoch,
+        &sidecar,
+        &[model.to_string_lossy().into_owned()],
+        move |line| {
+            let _ = events.emit("voice", line);
+        },
+        move |expected| {
+            if !expected {
+                let _ = exits.emit("voice", r#"{"event":"error","message":"voice process exited"}"#);
+            }
+        },
+    )
+}
+
+#[tauri::command]
+fn voice_stop(voice: State<VoiceManager>) {
+    voice.stop();
+}
+
+#[tauri::command]
+fn voice_pause(voice: State<VoiceManager>) {
+    voice.pause();
+}
+
+#[tauri::command]
+fn voice_resume(voice: State<VoiceManager>) {
+    voice.resume();
+}
+
+#[tauri::command]
 fn stress_mode() -> bool {
     std::env::var("K_SHELL_STRESS").is_ok()
 }
@@ -154,7 +199,8 @@ pub fn run() {
     tauri::Builder::default()
         .menu(app_menu)
         .manage(PtyManager::default())
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, stress_mode, mark])
+        .manage(VoiceManager::default())
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, voice_start, voice_stop, voice_pause, voice_resume, stress_mode, mark])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
