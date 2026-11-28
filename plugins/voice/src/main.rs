@@ -2,16 +2,18 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use kterm_voice::{ensure_model, status_text, to_16k, Input, Output, Recognizer, Segmenter, State};
 use std::io::BufRead;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 
 const MAX_QUEUED_AUDIO_CHUNKS: usize = 4096;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 enum Message {
     Audio(Vec<f32>),
     Input(Input),
     Loaded(Result<Recognizer, String>),
     AudioError(String),
-    Eof,
 }
 
 fn emit(output: Output) {
@@ -81,14 +83,17 @@ fn main() {
     let inputs = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
-            if let Some(input) = Input::parse(&line) {
-                let _ = inputs.send(Message::Input(input));
+            match Input::parse(&line) {
+                Some(Input::Command(name)) if name == "toggle" && ACTIVE.load(Ordering::SeqCst) => finish(),
+                Some(input) => {
+                    let _ = inputs.send(Message::Input(input));
+                }
+                None => {}
             }
         }
-        let _ = inputs.send(Message::Eof);
+        finish();
     });
 
-    let mut active = false;
     let mut focused = true;
     let mut recognizer: Option<Recognizer> = None;
     let mut stream: Option<Stream> = None;
@@ -97,10 +102,9 @@ fn main() {
     for message in rx {
         match message {
             Message::Input(Input::Command(name)) if name == "toggle" => {
-                if active {
+                if ACTIVE.swap(true, Ordering::SeqCst) {
                     finish();
                 }
-                active = true;
                 load(tx.clone());
             }
             Message::Input(Input::Command(_)) => {}
@@ -145,7 +149,6 @@ fn main() {
                     stream = Some(open_stream(tx.clone()).unwrap_or_else(|e| fail(e)));
                 }
             }
-            Message::Eof => finish(),
         }
     }
 }

@@ -172,10 +172,11 @@ fn plugin_focus(focused: bool, host: State<PluginHost>) {
 }
 
 fn discover_plugins(app: &AppHandle) -> Plugins {
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
-    let bundled = app.path().resource_dir().map(|d| d.join("plugins")).unwrap_or_default();
-    let user = home.join("Library/Application Support/kterm/plugins");
-    let (found, errors) = plugins::discover(&bundled, &user, &home.join(".config/kterm/config.json"));
+    let (Ok(home), Ok(resources)) = (app.path().home_dir(), app.path().resource_dir()) else {
+        return Plugins { found: Vec::new(), errors: vec!["plugins: cannot locate home or app resources".into()] };
+    };
+    let search = [home.join("Library/Application Support/kterm/plugins"), resources.join("plugins")];
+    let (found, errors) = plugins::discover(&search, &home.join(".config/kterm/config.json"));
     Plugins { found, errors }
 }
 

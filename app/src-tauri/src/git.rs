@@ -36,7 +36,11 @@ pub(crate) fn git_capped(dir: &Path, args: &[&str], ok_codes: &[i32], max: usize
     });
     let mut stdout = Vec::new();
     let limit = max.saturating_add(1) as u64;
-    child.stdout.take().unwrap().take(limit).read_to_end(&mut stdout).map_err(|e| e.to_string())?;
+    if let Err(e) = child.stdout.take().unwrap().take(limit).read_to_end(&mut stdout) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.to_string());
+    }
     if stdout.len() > max {
         let _ = child.kill();
         let _ = child.wait();

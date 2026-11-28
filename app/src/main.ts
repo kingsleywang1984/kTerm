@@ -136,7 +136,7 @@ function renderStatus(): void {
 
 function showNotices(messages: string[]): void {
   if (messages.length === 0) return;
-  notices = messages.map((m) => `⚠ ${m}`);
+  notices = [...new Set([...notices, ...messages.map((m) => `⚠ ${m}`)])];
   renderStatus();
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => {
@@ -334,8 +334,8 @@ window.addEventListener("keydown", onKeyDown, true);
 listen<number>("pty-exit", (e) => closeTerminal(e.payload));
 listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.payload.id, e.payload.line));
 listen<{ id: string; code: number }>("plugin-exit", (e) => onPluginExit(e.payload.id, e.payload.code));
-window.addEventListener("blur", () => pluginFocus(false));
-window.addEventListener("focus", () => pluginFocus(true));
+window.addEventListener("blur", () => pluginFocus(false).catch(() => {}));
+window.addEventListener("focus", () => pluginFocus(true).catch(() => {}));
 loadPlugins().catch((e) => showNotices([String(e)]));
 setTimeout(pollLocations, LOCATION_POLL_MS);
 homeDir()
