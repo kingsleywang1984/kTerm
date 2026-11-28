@@ -8,10 +8,9 @@ import {
   ptyWrite,
   stressMode,
   tabLocation,
-  voicePause,
-  voiceResume,
-  voiceStart,
-  voiceStop,
+  pluginCommand,
+  pluginFocus,
+  pluginsList,
 } from "./api";
 import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
@@ -21,7 +20,7 @@ import { StatusBar } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
-import { VoiceState, dictationText, voiceLabel } from "./voice";
+import { Binding, bindShortcuts, insertSpacing } from "./plugins";
 import { Workspace, WorkspaceStore } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
@@ -47,8 +46,23 @@ const tabBar = new TabBar(document.getElementById("tabbar")!, {
 const statusBar = new StatusBar(document.getElementById("statusbar")!);
 let visibleId: number | undefined;
 let openToken = 0;
-let voiceState: VoiceState = "off";
-let voiceDetail = "";
+const CORE_SHORTCUTS = new Set([
+  "⇧KeyT",
+  "KeyT",
+  "KeyW",
+  "⇧BracketLeft",
+  "⇧BracketRight",
+  "KeyD",
+  "KeyG",
+  "KeyR",
+  "KeyB",
+  ...Array.from({ length: 9 }, (_, i) => `Digit${i + 1}`),
+]);
+const NOTICE_MS = 10000;
+let pluginBindings = new Map<string, Binding>();
+const pluginNames = new Map<string, string>();
+const pluginStatus = new Map<string, string>();
+let notices: string[] = [];
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -104,46 +118,49 @@ function render(): void {
   if (!diffView && !gitPanel && !(document.activeElement instanceof HTMLInputElement)) visible()?.focus();
   sidebar.setActive(ws?.id);
   tabBar.render(ws);
-  statusBar.render(tab, voiceLabel(voiceState, voiceDetail));
+  renderStatus();
 }
 
-function setVoice(state: VoiceState, detail = ""): void {
-  voiceState = state;
-  voiceDetail = detail;
-  statusBar.render(store.activeTerminal(), voiceLabel(voiceState, voiceDetail));
+function renderStatus(): void {
+  statusBar.render(store.activeTerminal(), [...notices, ...pluginStatus.values()]);
 }
 
-function voiceOn(): boolean {
-  return voiceState !== "off" && voiceState !== "error";
+function showNotices(messages: string[]): void {
+  if (messages.length === 0) return;
+  notices = messages.map((m) => `⚠ ${m}`);
+  renderStatus();
+  setTimeout(() => {
+    notices = [];
+    renderStatus();
+  }, NOTICE_MS);
 }
 
-function toggleVoice(): void {
-  if (voiceOn()) {
-    voiceStop();
-    setVoice("off");
-    return;
-  }
-  setVoice("loading");
-  voiceStart().catch((e) => setVoice("error", String(e)));
-}
-
-function insertDictation(text: string): void {
+function insertText(text: string): void {
   const terminal = visible();
   if (!terminal || visibleId === undefined) return;
-  const written = dictationText(text, terminal.dictationTail);
+  const written = insertSpacing(text, terminal.insertTail);
   ptyWrite(visibleId, written).catch(() => {});
-  terminal.dictationTail = !/\s$/.test(written);
+  terminal.insertTail = !/\s$/.test(written);
 }
 
-function onVoiceEvent(line: string): void {
-  if (!voiceOn()) return;
-  const event = JSON.parse(line);
-  if (event.event === "state") setVoice(event.state);
-  else if (event.event === "text") insertDictation(event.text);
-  else if (event.event === "error") {
-    voiceStop();
-    setVoice("error", event.message);
-  }
+function onPluginMessage(id: string, line: string): void {
+  const message = JSON.parse(line);
+  if (message.type === "status") pluginStatus.set(id, String(message.text ?? ""));
+  else if (message.type === "insertText") insertText(String(message.text ?? ""));
+  renderStatus();
+}
+
+function onPluginExit(id: string, code: number, sentStatus: boolean): void {
+  if (code !== 0 && !sentStatus) pluginStatus.set(id, `⚠ ${pluginNames.get(id) ?? id} exited`);
+  renderStatus();
+}
+
+async function loadPlugins(): Promise<void> {
+  const { plugins, errors } = await pluginsList();
+  plugins.forEach((p) => pluginNames.set(p.id, p.name));
+  const { bindings, conflicts } = bindShortcuts(plugins, CORE_SHORTCUTS);
+  pluginBindings = bindings;
+  showNotices([...errors, ...conflicts]);
 }
 
 function activateWorkspace(id: number): void {
@@ -271,10 +288,11 @@ function onKeyDown(e: KeyboardEvent): void {
     else closeDiff();
     return;
   }
-  if (!e.metaKey || e.altKey || e.ctrlKey) return;
+  if (!e.metaKey || e.ctrlKey) return;
   const ws = store.active();
   const tab = store.activeTerminal();
-  const key = e.shiftKey ? `⇧${e.code}` : e.code;
+  const key = `${e.altKey ? "⌥" : ""}${e.shiftKey ? "⇧" : ""}${e.code}`;
+  const binding = pluginBindings.get(key);
   let handled = true;
   if (key === "⇧KeyT") newWorkspace();
   else if (key === "KeyT" && ws) newTerminal(ws.id);
@@ -284,12 +302,12 @@ function onKeyDown(e: KeyboardEvent): void {
   else if (key === "KeyD" && tab) diffView ? closeDiff() : openTabDiff(tab);
   else if (key === "KeyG" && tab) gitPanel ? closeGitPanel() : openGitPanel(tab);
   else if (key === "KeyR" && diffView) diffView.refresh();
-  else if (key === "⇧KeyM") toggleVoice();
   else if (key === "KeyB") diffView ? diffView.toggleFiles() : sidebarPanel.toggle();
   else if (/^Digit[1-9]$/.test(key)) {
     const target = store.byIndex(Number(key.slice(5)) - 1);
     if (target) activateWorkspace(target.id);
-  } else handled = false;
+  } else if (binding) pluginCommand(binding.id, binding.command).catch((err) => showNotices([String(err)]));
+  else handled = false;
   if (handled) {
     e.preventDefault();
     e.stopPropagation();
@@ -300,10 +318,13 @@ const sidebarPanel = new CollapsiblePanel(document.getElementById("sidebar-handl
 new ResizeObserver(() => visible()?.fit()).observe(container);
 window.addEventListener("keydown", onKeyDown, true);
 listen<number>("pty-exit", (e) => closeTerminal(e.payload));
-listen<string>("voice", (e) => onVoiceEvent(e.payload));
-listen<number>("voice-download", (e) => voiceOn() && setVoice("downloading", `${e.payload}%`));
-window.addEventListener("blur", () => voicePause());
-window.addEventListener("focus", () => voiceResume());
+listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.payload.id, e.payload.line));
+listen<{ id: string; code: number; sentStatus: boolean }>("plugin-exit", (e) =>
+  onPluginExit(e.payload.id, e.payload.code, e.payload.sentStatus),
+);
+window.addEventListener("blur", () => pluginFocus(false));
+window.addEventListener("focus", () => pluginFocus(true));
+loadPlugins().catch((e) => showNotices([String(e)]));
 setTimeout(pollLocations, LOCATION_POLL_MS);
 homeDir()
   .then((home) => {
