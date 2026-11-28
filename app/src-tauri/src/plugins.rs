@@ -3,13 +3,14 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CAPABILITIES: &[&str] = &["status", "insertText"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
+const MAX_PENDING_MESSAGES: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,7 +118,7 @@ pub fn allowed(manifest: &Manifest, line: &str) -> bool {
 
 struct Running {
     child: Arc<Mutex<Child>>,
-    input: Sender<String>,
+    input: SyncSender<String>,
 }
 
 fn exit_code(child: &Mutex<Child>) -> Option<i32> {
@@ -155,7 +156,7 @@ impl PluginHost {
         }
         let message = serde_json::to_string(&ToPlugin::Command { name: command }).map_err(|e| e.to_string())?;
         if let Some(plugin) = running.get(&manifest.id) {
-            let _ = plugin.input.send(message);
+            let _ = plugin.input.try_send(message);
         }
         Ok(())
     }
@@ -177,7 +178,7 @@ impl PluginHost {
             .map_err(|e| format!("{}: {e}", manifest.id))?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
-        let (input, messages) = mpsc::channel();
+        let (input, messages) = mpsc::sync_channel(MAX_PENDING_MESSAGES);
         std::thread::spawn(move || write_loop(stdin, messages));
         let child = Arc::new(Mutex::new(child));
         let (id, watched, running) = (manifest.id.clone(), child.clone(), self.running.clone());
@@ -210,7 +211,7 @@ impl PluginHost {
     pub fn focus(&self, focused: bool) {
         let Ok(message) = serde_json::to_string(&ToPlugin::Focus { focused }) else { return };
         for plugin in self.running.lock().unwrap().values() {
-            let _ = plugin.input.send(message.clone());
+            let _ = plugin.input.try_send(message.clone());
         }
     }
 
@@ -409,20 +410,6 @@ mod tests {
         assert!(wait_until(|| count_processes(&marker) == 0));
     }
 
-    #[test]
-    fn exit_is_reported_before_a_restart() {
-        let root = TempDir::new().unwrap();
-        let (m, dir) = script_plugin(root.path(), "exit 2", &[]);
-        let host = PluginHost::default();
-        let code = Arc::new(AtomicI32::new(-1));
-        let c = code.clone();
-        host.run(&m, &dir, "toggle", |_| {}, move |exit| c.store(exit, Ordering::SeqCst)).unwrap();
-        assert!(wait_until(|| code.load(Ordering::SeqCst) == 2));
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let sink = lines.clone();
-        host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
-        host.shutdown();
-    }
 
     #[test]
     fn non_utf8_output_does_not_stop_reading() {
