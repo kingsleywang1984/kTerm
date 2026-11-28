@@ -1,4 +1,5 @@
 .DS_Store
 .superpowers/
 spike/
-app/src-tauri/plugins-dist/
+app/src-tauri/plugins-dist/*
+!app/src-tauri/plugins-dist/.gitkeep

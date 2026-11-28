@@ -4,12 +4,13 @@ use kterm_voice::{ensure_model, status_text, to_16k, Input, Output, Recognizer, 
 use std::io::BufRead;
 use std::sync::mpsc::{self, SyncSender};
 
-const QUEUE_CHUNKS: usize = 256;
+const MAX_QUEUED_AUDIO_CHUNKS: usize = 4096;
 
 enum Message {
     Audio(Vec<f32>),
     Input(Input),
     Loaded(Result<Recognizer, String>),
+    AudioError(String),
     Eof,
 }
 
@@ -37,13 +38,16 @@ where
     f32: FromSample<T>,
 {
     let (channels, rate) = (config.channels, config.sample_rate);
+    let errors = tx.clone();
     device.build_input_stream(
         config,
         move |data: &[T], _: &_| {
             let floats: Vec<f32> = data.iter().map(|s| s.to_sample::<f32>()).collect();
             let _ = tx.try_send(Message::Audio(to_16k(&floats, channels, rate)));
         },
-        |e| eprintln!("audio error: {e}"),
+        move |e| {
+            let _ = errors.try_send(Message::AudioError(e.to_string()));
+        },
         None,
     )
 }
@@ -73,7 +77,7 @@ fn load(tx: SyncSender<Message>) {
 }
 
 fn main() {
-    let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
+    let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_AUDIO_CHUNKS);
     let inputs = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -133,6 +137,12 @@ fn main() {
                         Err(e) => eprintln!("transcription failed: {e}"),
                     }
                     status(State::Listening, "");
+                }
+            }
+            Message::AudioError(e) => {
+                eprintln!("audio error: {e}");
+                if stream.take().is_some() {
+                    stream = Some(open_stream(tx.clone()).unwrap_or_else(|e| fail(e)));
                 }
             }
             Message::Eof => finish(),

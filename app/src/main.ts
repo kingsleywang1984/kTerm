@@ -20,7 +20,7 @@ import { StatusBar } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
-import { Binding, bindShortcuts, insertSpacing } from "./plugins";
+import { Binding, bindShortcuts, exitStatus, insertSpacing, stripControl } from "./plugins";
 import { Workspace, WorkspaceStore } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
@@ -57,12 +57,21 @@ const CORE_SHORTCUTS = new Set([
   "KeyR",
   "KeyB",
   ...Array.from({ length: 9 }, (_, i) => `Digit${i + 1}`),
+  "KeyQ",
+  "KeyH",
+  "KeyC",
+  "KeyV",
+  "KeyX",
+  "KeyA",
+  "KeyZ",
+  "⇧KeyZ",
 ]);
 const NOTICE_MS = 10000;
 let pluginBindings = new Map<string, Binding>();
 const pluginNames = new Map<string, string>();
 const pluginStatus = new Map<string, string>();
 let notices: string[] = [];
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -129,7 +138,8 @@ function showNotices(messages: string[]): void {
   if (messages.length === 0) return;
   notices = messages.map((m) => `⚠ ${m}`);
   renderStatus();
-  setTimeout(() => {
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
     notices = [];
     renderStatus();
   }, NOTICE_MS);
@@ -138,7 +148,9 @@ function showNotices(messages: string[]): void {
 function insertText(text: string): void {
   const terminal = visible();
   if (!terminal || visibleId === undefined) return;
-  const written = insertSpacing(text, terminal.insertTail);
+  const clean = stripControl(text);
+  if (!clean) return;
+  const written = insertSpacing(clean, terminal.insertTail);
   ptyWrite(visibleId, written).catch(() => {});
   terminal.insertTail = !/\s$/.test(written);
 }
@@ -150,8 +162,10 @@ function onPluginMessage(id: string, line: string): void {
   renderStatus();
 }
 
-function onPluginExit(id: string, code: number, sentStatus: boolean): void {
-  if (code !== 0 && !sentStatus) pluginStatus.set(id, `⚠ ${pluginNames.get(id) ?? id} exited`);
+function onPluginExit(id: string, code: number): void {
+  const status = exitStatus(pluginStatus.get(id), code, pluginNames.get(id) ?? id);
+  if (status === undefined) pluginStatus.delete(id);
+  else pluginStatus.set(id, status);
   renderStatus();
 }
 
@@ -319,9 +333,7 @@ new ResizeObserver(() => visible()?.fit()).observe(container);
 window.addEventListener("keydown", onKeyDown, true);
 listen<number>("pty-exit", (e) => closeTerminal(e.payload));
 listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.payload.id, e.payload.line));
-listen<{ id: string; code: number; sentStatus: boolean }>("plugin-exit", (e) =>
-  onPluginExit(e.payload.id, e.payload.code, e.payload.sentStatus),
-);
+listen<{ id: string; code: number }>("plugin-exit", (e) => onPluginExit(e.payload.id, e.payload.code));
 window.addEventListener("blur", () => pluginFocus(false));
 window.addEventListener("focus", () => pluginFocus(true));
 loadPlugins().catch((e) => showNotices([String(e)]));
