@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -121,7 +122,15 @@ pub fn allowed(manifest: &Manifest, line: &str) -> bool {
 
 struct Running {
     child: Child,
-    stdin: ChildStdin,
+    input: Sender<String>,
+}
+
+fn write_loop(mut stdin: ChildStdin, messages: mpsc::Receiver<String>) {
+    for message in messages {
+        if writeln!(stdin, "{message}").is_err() {
+            break;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -136,15 +145,18 @@ impl PluginHost {
         dir: &Path,
         command: &str,
         on_line: impl Fn(String) + Send + 'static,
-        on_exit: impl FnOnce(i32, bool) + Send + 'static,
+        on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
         let mut running = self.running.lock().unwrap();
+        if running.get_mut(&manifest.id).is_some_and(|p| !matches!(p.child.try_wait(), Ok(None))) {
+            running.remove(&manifest.id);
+        }
         if !running.contains_key(&manifest.id) {
             running.insert(manifest.id.clone(), self.spawn(manifest, dir, on_line, on_exit)?);
         }
         let message = serde_json::to_string(&CommandMessage { kind: "command", name: command }).map_err(|e| e.to_string())?;
-        if let Some(plugin) = running.get_mut(&manifest.id) {
-            let _ = writeln!(plugin.stdin, "{message}");
+        if let Some(plugin) = running.get(&manifest.id) {
+            let _ = plugin.input.send(message);
         }
         Ok(())
     }
@@ -154,7 +166,7 @@ impl PluginHost {
         manifest: &Manifest,
         dir: &Path,
         on_line: impl Fn(String) + Send + 'static,
-        on_exit: impl FnOnce(i32, bool) + Send + 'static,
+        on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<Running, String> {
         let mut child = Command::new(dir.join(&manifest.command))
             .args(&manifest.args)
@@ -166,11 +178,11 @@ impl PluginHost {
             .map_err(|e| format!("{}: {e}", manifest.id))?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stdin = child.stdin.take().ok_or("no stdin")?;
+        let (input, messages) = mpsc::channel();
+        std::thread::spawn(move || write_loop(stdin, messages));
         let (id, pid, running) = (manifest.id.clone(), child.id(), self.running.clone());
         std::thread::spawn(move || {
-            let mut sent_status = false;
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                sent_status |= message_type(&line).as_deref() == Some("status");
                 on_line(line);
             }
             let mut map = running.lock().unwrap();
@@ -178,24 +190,24 @@ impl PluginHost {
                 let mut plugin = map.remove(&id).unwrap();
                 drop(map);
                 let code = plugin.child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-                on_exit(code, sent_status);
+                on_exit(code);
             }
         });
-        Ok(Running { child, stdin })
+        Ok(Running { child, input })
     }
 
     pub fn focus(&self, focused: bool) {
         let Ok(message) = serde_json::to_string(&FocusMessage { kind: "focus", focused }) else { return };
-        for plugin in self.running.lock().unwrap().values_mut() {
-            let _ = writeln!(plugin.stdin, "{message}");
+        for plugin in self.running.lock().unwrap().values() {
+            let _ = plugin.input.send(message.clone());
         }
     }
 
     pub fn shutdown(&self) {
         let plugins: Vec<Running> = self.running.lock().unwrap().drain().map(|(_, p)| p).collect();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
-        for Running { mut child, stdin } in plugins {
-            drop(stdin);
+        for Running { mut child, input } in plugins {
+            drop(input);
             while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -208,7 +220,7 @@ impl PluginHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
@@ -332,7 +344,7 @@ mod tests {
         let lines = Arc::new(Mutex::new(Vec::new()));
         for _ in 0..2 {
             let sink = lines.clone();
-            host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_, _| {}).unwrap();
+            host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
         }
         assert!(wait_until(|| lines.lock().unwrap().len() == 2));
         assert_eq!(lines.lock().unwrap()[0], r#"{"type":"command","name":"toggle"}"#);
@@ -346,25 +358,34 @@ mod tests {
         let host = PluginHost::default();
         let lines = Arc::new(Mutex::new(Vec::new()));
         let sink = lines.clone();
-        host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_, _| {}).unwrap();
+        host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
         host.focus(false);
         assert!(wait_until(|| lines.lock().unwrap().iter().any(|l| l == r#"{"type":"focus","focused":false}"#)));
         host.shutdown();
     }
 
     #[test]
-    fn exit_reports_code_and_status() {
+    fn plugin_not_reading_stdin_does_not_block() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "sleep 5", &[]);
+        let host = PluginHost::default();
+        host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
+        let start = Instant::now();
+        for _ in 0..5000 {
+            host.focus(false);
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+        host.shutdown();
+    }
+
+    #[test]
+    fn exit_reports_code() {
         let root = TempDir::new().unwrap();
         let (m, dir) = script_plugin(root.path(), r#"echo '{"type":"status","text":"x"}'; exit 3"#, &["status"]);
         let host = PluginHost::default();
-        let (code, sent) = (Arc::new(AtomicI32::new(-1)), Arc::new(AtomicBool::new(false)));
-        let (c, s) = (code.clone(), sent.clone());
-        host.run(&m, &dir, "toggle", |_| {}, move |exit, status| {
-            c.store(exit, Ordering::SeqCst);
-            s.store(status, Ordering::SeqCst);
-        })
-        .unwrap();
+        let code = Arc::new(AtomicI32::new(-1));
+        let c = code.clone();
+        host.run(&m, &dir, "toggle", |_| {}, move |exit| c.store(exit, Ordering::SeqCst)).unwrap();
         assert!(wait_until(|| code.load(Ordering::SeqCst) == 3));
-        assert!(sent.load(Ordering::SeqCst));
     }
 }

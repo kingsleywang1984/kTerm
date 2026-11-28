@@ -28,6 +28,12 @@ pub(crate) fn git_capped(dir: &Path, args: &[&str], ok_codes: &[i32], max: usize
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| e.to_string())?;
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut stderr = String::new();
+        let _ = stderr_pipe.read_to_string(&mut stderr);
+        stderr
+    });
     let mut stdout = Vec::new();
     let limit = max.saturating_add(1) as u64;
     child.stdout.take().unwrap().take(limit).read_to_end(&mut stdout).map_err(|e| e.to_string())?;
@@ -36,8 +42,7 @@ pub(crate) fn git_capped(dir: &Path, args: &[&str], ok_codes: &[i32], max: usize
         let _ = child.wait();
         return Ok(None);
     }
-    let mut stderr = String::new();
-    let _ = child.stderr.take().unwrap().read_to_string(&mut stderr);
+    let stderr = stderr_reader.join().unwrap_or_default();
     let status = child.wait().map_err(|e| e.to_string())?;
     if !status.code().is_some_and(|c| ok_codes.contains(&c)) {
         return Err(stderr.trim().to_string());

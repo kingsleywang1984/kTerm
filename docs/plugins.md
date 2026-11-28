@@ -44,7 +44,7 @@ Plugins in the repo are built and copied into `kTerm.app/Contents/Resources/plug
 | `shortcuts` | `key` is added to `⌘`: optional `Alt+` and/or `Shift+`, then one letter or digit. `command` is the name sent to the plugin. |
 | `capabilities` | What the plugin may ask kTerm to do: `status`, `insertText`. |
 
-Shortcuts already used by kTerm or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
+Shortcuts already used by kTerm (including the standard `⌘Q`, `⌘H`, `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘⇧Z`) or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
 
 ## Protocol
 
@@ -67,7 +67,7 @@ Plugin → kTerm (stdout):
 ```
 
 - `status` (needs `status`): replaces this plugin's text in the status bar. An empty string clears it.
-- `insertText` (needs `insertText`): typed into the active terminal as keyboard input. kTerm never adds a newline. Consecutive inserts into the same terminal are separated by one space unless the user typed in between.
+- `insertText` (needs `insertText`): typed into the active terminal as keyboard input. Control characters (including newlines and escape sequences) are removed, so a plugin can never press Enter. Consecutive inserts into the same terminal are separated by one space unless the user typed in between.
 
 Unknown message types and fields are ignored on both sides, so new ones can be added without breaking existing plugins. Messages for undeclared capabilities are dropped. Write diagnostics to stderr, not stdout.
 
@@ -75,7 +75,7 @@ Unknown message types and fields are ignored on both sides, so new ones can be a
 
 - kTerm reads manifests and the config once at startup. Restart kTerm after changing either.
 - A plugin may exit whenever it is done (voice exits when toggled off). The next shortcut press starts it again.
-- The plugin's last status text stays visible after it exits. Exit code 0 means a normal exit. On a non-zero exit, send a status that explains the failure first (e.g. `⚠ no microphone found`); if a plugin exits non-zero without ever sending a status, kTerm shows "<name> exited".
+- Exit code 0 is a normal exit and the plugin's last status text stays as it was (send `""` first to clear it). On a non-zero exit, kTerm keeps the last status only if it starts with `⚠`; otherwise it shows "⚠ <name> exited". So send a status like `⚠ no microphone found` before exiting with an error.
 
 ## Enabling plugins
 

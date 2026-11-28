@@ -139,7 +139,6 @@ struct PluginMessage {
 struct PluginExit {
     id: String,
     code: i32,
-    sent_status: bool,
 }
 
 #[tauri::command]
@@ -161,8 +160,8 @@ fn plugin_command(id: String, name: String, app: AppHandle, plugins: State<Plugi
                 let _ = lines.emit("plugin-message", PluginMessage { id: line_id.clone(), line });
             }
         },
-        move |code, sent_status| {
-            let _ = exits.emit("plugin-exit", PluginExit { id: exit_id, code, sent_status });
+        move |code| {
+            let _ = exits.emit("plugin-exit", PluginExit { id: exit_id, code });
         },
     )
 }
