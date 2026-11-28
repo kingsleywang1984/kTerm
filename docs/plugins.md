@@ -63,7 +63,7 @@ Plugin → kTerm (stdout):
 
 ```json
 {"type":"status","text":"🎙 listening"}
-{"type":"insertText","text":"帮我 review 一下这个 PR"}
+{"type":"insertText","text":"please review this PR"}
 ```
 
 - `status` (needs `status`): replaces this plugin's text in the status bar. An empty string clears it.
