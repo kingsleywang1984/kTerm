@@ -1,6 +1,5 @@
 use std::path::Path;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
-use zhconv::{zhconv, Variant};
 
 const INITIAL_PROMPT: &str = "以下是简体中文和英文混合的技术对话。";
 const HALLUCINATIONS: &[&str] = &[
@@ -39,7 +38,7 @@ impl Recognizer {
 }
 
 pub fn clean_text(raw: &str) -> Option<String> {
-    let text = zhconv(raw.trim(), Variant::ZhHans);
+    let text = fast2s::convert(raw.trim());
     let key = normalize(&text);
     if key.is_empty() || HALLUCINATIONS.contains(&key.as_str()) {
         return None;
