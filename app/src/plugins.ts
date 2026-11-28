@@ -33,7 +33,7 @@ export function insertSpacing(text: string, previousEndsWithText: boolean): stri
 }
 
 export function stripControl(text: string): string {
-  return text.replace(/[\x00-\x1f\x7f]/g, "");
+  return text.replace(/[\x00-\x1f\x7f-\x9f]/g, "");
 }
 
 export function exitStatus(last: string | undefined, code: number, name: string): string | undefined {

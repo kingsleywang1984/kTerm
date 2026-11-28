@@ -2,12 +2,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use kterm_voice::{ensure_model, status_text, to_16k, Input, Output, Recognizer, Segmenter, State};
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender};
 
 const MAX_QUEUED_AUDIO_CHUNKS: usize = 4096;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static QUEUED_AUDIO: AtomicUsize = AtomicUsize::new(0);
 
 enum Message {
     Audio(Vec<f32>),
@@ -34,7 +35,7 @@ fn fail(message: String) -> ! {
     std::process::exit(1);
 }
 
-fn build<T>(device: &cpal::Device, config: StreamConfig, tx: SyncSender<Message>) -> Result<Stream, cpal::Error>
+fn build<T>(device: &cpal::Device, config: StreamConfig, tx: Sender<Message>) -> Result<Stream, cpal::Error>
 where
     T: SizedSample,
     f32: FromSample<T>,
@@ -44,17 +45,22 @@ where
     device.build_input_stream(
         config,
         move |data: &[T], _: &_| {
+            if QUEUED_AUDIO.load(Ordering::SeqCst) >= MAX_QUEUED_AUDIO_CHUNKS {
+                return;
+            }
             let floats: Vec<f32> = data.iter().map(|s| s.to_sample::<f32>()).collect();
-            let _ = tx.try_send(Message::Audio(to_16k(&floats, channels, rate)));
+            if tx.send(Message::Audio(to_16k(&floats, channels, rate))).is_ok() {
+                QUEUED_AUDIO.fetch_add(1, Ordering::SeqCst);
+            }
         },
         move |e| {
-            let _ = errors.try_send(Message::AudioError(e.to_string()));
+            let _ = errors.send(Message::AudioError(e.to_string()));
         },
         None,
     )
 }
 
-fn open_stream(tx: SyncSender<Message>) -> Result<Stream, String> {
+fn open_stream(tx: Sender<Message>) -> Result<Stream, String> {
     let device = cpal::default_host().default_input_device().ok_or("no microphone found")?;
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
     let config = supported.config();
@@ -68,7 +74,7 @@ fn open_stream(tx: SyncSender<Message>) -> Result<Stream, String> {
     Ok(stream)
 }
 
-fn load(tx: SyncSender<Message>) {
+fn load(tx: Sender<Message>) {
     std::thread::spawn(move || {
         let result = ensure_model(|percent| status(State::Downloading, &format!("{percent}%"))).and_then(|model| {
             status(State::Loading, "");
@@ -79,7 +85,7 @@ fn load(tx: SyncSender<Message>) {
 }
 
 fn main() {
-    let (tx, rx) = mpsc::sync_channel(MAX_QUEUED_AUDIO_CHUNKS);
+    let (tx, rx) = mpsc::channel();
     let inputs = tx.clone();
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
@@ -132,6 +138,7 @@ fn main() {
                 }
             }
             Message::Audio(samples) => {
+                QUEUED_AUDIO.fetch_sub(1, Ordering::SeqCst);
                 let (Some(recognizer), Some(_)) = (recognizer.as_mut(), stream.as_ref()) else { continue };
                 for utterance in segmenter.push(&samples) {
                     status(State::Transcribing, "");

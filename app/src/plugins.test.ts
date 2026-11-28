@@ -40,6 +40,7 @@ test("control characters are stripped from inserted text", () => {
   expect(stripControl("rm -rf build\r")).toBe("rm -rf build");
   expect(stripControl("a\x1b[31mb\x7f\nc")).toBe("a[31mbc");
   expect(stripControl("帮我 review")).toBe("帮我 review");
+  expect(stripControl("a\u009b31mb\u0085c")).toBe("a31mbc");
 });
 
 test("exit status keeps an error the plugin reported", () => {
