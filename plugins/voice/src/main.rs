@@ -1,7 +1,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use kterm_voice::{ensure_model, status_text, to_16k, Input, Output, Recognizer, Segmenter, State};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 
@@ -17,7 +17,7 @@ enum Message {
 }
 
 fn emit(output: Output) {
-    println!("{}", output.to_line());
+    let _ = writeln!(std::io::stdout().lock(), "{}", output.to_line());
 }
 
 fn status(state: State, detail: &str) {

@@ -23,6 +23,7 @@ struct Recording {
     audio: Vec<f32>,
     speech_frames: usize,
     silence_run: usize,
+    min_rms: f32,
 }
 
 impl Segmenter {
@@ -48,6 +49,7 @@ impl Segmenter {
             return None;
         };
         rec.audio.extend_from_slice(frame);
+        rec.min_rms = rec.min_rms.min(rms);
         if speech {
             rec.speech_frames += 1;
             rec.silence_run = 0;
@@ -55,7 +57,7 @@ impl Segmenter {
             rec.silence_run += 1;
         }
         if rec.audio.len() >= MAX_LEN {
-            self.noise_floor = self.noise_floor.max(rms);
+            self.noise_floor = self.noise_floor.max(rec.min_rms);
             let mut rec = self.recording.take()?;
             rec.audio.truncate(MAX_LEN);
             return Some(rec.audio);
@@ -83,7 +85,7 @@ impl Segmenter {
         if self.speech_run >= START_FRAMES {
             self.speech_run = 0;
             let audio = self.preroll.drain(..).collect();
-            self.recording = Some(Recording { audio, speech_frames: START_FRAMES, silence_run: 0 });
+            self.recording = Some(Recording { audio, speech_frames: START_FRAMES, silence_run: 0, min_rms: rms });
         }
     }
 }
@@ -143,6 +145,15 @@ mod tests {
         let mut s = Segmenter::new();
         let audio = [noise(0.5, 0.002), noise(180.0, 0.015)].concat();
         assert!(feed(&mut s, &audio).len() <= 2);
+    }
+
+    #[test]
+    fn speech_after_a_long_utterance_is_still_heard() {
+        let mut s = Segmenter::new();
+        let word = [sine(0.2, 0.3), sine(0.2, 0.03)].concat();
+        let speech: Vec<f32> = word.iter().copied().cycle().take(45 * RATE as usize).collect();
+        let audio = [noise(0.5, 0.002), speech, noise(1.0, 0.002)].concat();
+        assert!(feed(&mut s, &audio).len() >= 2);
     }
 
     #[test]
