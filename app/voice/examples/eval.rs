@@ -1,4 +1,4 @@
-use kshell_voice::Recognizer;
+use kterm_voice::Recognizer;
 use std::path::Path;
 use std::time::Instant;
 

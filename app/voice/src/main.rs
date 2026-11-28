@@ -1,6 +1,6 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
-use kshell_voice::{to_16k, Command, Event, Recognizer, Segmenter, State};
+use kterm_voice::{to_16k, Command, Event, Recognizer, Segmenter, State};
 use std::io::BufRead;
 use std::path::Path;
 use std::sync::mpsc::{self, SyncSender};
@@ -58,7 +58,7 @@ fn open_stream(tx: SyncSender<Message>) -> Result<Stream, String> {
 }
 
 fn main() {
-    let model = std::env::args().nth(1).unwrap_or_else(|| fail("usage: kshell-voice <model>".into()));
+    let model = std::env::args().nth(1).unwrap_or_else(|| fail("usage: kterm-voice <model>".into()));
     emit_state(State::Loading);
     let mut recognizer = Recognizer::load(Path::new(&model)).unwrap_or_else(|e| fail(e));
 

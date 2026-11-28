@@ -25,7 +25,7 @@ fn shell_command(lang: Option<std::ffi::OsString>) -> CommandBuilder {
     cmd.arg("-l");
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd.env("TERM_PROGRAM", "k-shell");
+    cmd.env("TERM_PROGRAM", "kTerm");
     cmd.env("LANG", lang.unwrap_or_else(|| "en_US.UTF-8".into()));
     if let Ok(home) = std::env::var("HOME") {
         cmd.cwd(home);
@@ -125,7 +125,7 @@ async fn voice_start(app: AppHandle, voice: State<'_, VoiceManager>) -> Result<(
     })
     .await
     .map_err(|e| e.to_string())??;
-    let sidecar = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("kshell-voice");
+    let sidecar = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("kterm-voice");
     let (events, exits) = (app.clone(), app);
     voice.start(
         epoch,
@@ -159,12 +159,12 @@ fn voice_resume(voice: State<VoiceManager>) {
 
 #[tauri::command]
 fn stress_mode() -> bool {
-    std::env::var("K_SHELL_STRESS").is_ok()
+    std::env::var("KTERM_STRESS").is_ok()
 }
 
 #[tauri::command]
 fn mark(label: String) {
-    let Ok(path) = std::env::var("K_SHELL_MARKS") else { return };
+    let Ok(path) = std::env::var("KTERM_MARKS") else { return };
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -176,7 +176,7 @@ fn mark(label: String) {
 }
 
 fn app_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let main = Submenu::with_items(app, "k-shell", true, &[&PredefinedMenuItem::quit(app, None)?])?;
+    let main = Submenu::with_items(app, "kTerm", true, &[&PredefinedMenuItem::quit(app, None)?])?;
     let edit = Submenu::with_items(
         app,
         "Edit",
