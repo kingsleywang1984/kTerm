@@ -2,12 +2,11 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use kterm_voice::{ensure_model, status_text, to_16k, Input, Output, Recognizer, Segmenter, State};
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 const MAX_QUEUED_AUDIO_CHUNKS: usize = 4096;
 
-static ACTIVE: AtomicBool = AtomicBool::new(false);
 static QUEUED_AUDIO: AtomicUsize = AtomicUsize::new(0);
 
 enum Message {
@@ -88,10 +87,12 @@ fn main() {
     let (tx, rx) = mpsc::channel();
     let inputs = tx.clone();
     std::thread::spawn(move || {
+        let mut started = false;
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match Input::parse(&line) {
-                Some(Input::Command(name)) if name == "toggle" && ACTIVE.load(Ordering::SeqCst) => finish(),
+                Some(Input::Command(name)) if name == "toggle" && started => finish(),
                 Some(input) => {
+                    started |= matches!(&input, Input::Command(name) if name == "toggle");
                     let _ = inputs.send(Message::Input(input));
                 }
                 None => {}
@@ -107,12 +108,7 @@ fn main() {
 
     for message in rx {
         match message {
-            Message::Input(Input::Command(name)) if name == "toggle" => {
-                if ACTIVE.swap(true, Ordering::SeqCst) {
-                    finish();
-                }
-                load(tx.clone());
-            }
+            Message::Input(Input::Command(name)) if name == "toggle" => load(tx.clone()),
             Message::Input(Input::Command(_)) => {}
             Message::Input(Input::Focus(now)) => {
                 focused = now;

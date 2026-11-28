@@ -3,6 +3,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { ptyAck, ptyKill, ptyResize, ptySpawn, ptyWrite } from "./api";
 
+const ACK_DELAY_MS = 16;
+
 export class TerminalTab {
   private readonly el: HTMLElement;
   private readonly term: Terminal;
@@ -11,6 +13,8 @@ export class TerminalTab {
   onOutput?: (bytes: Uint8Array) => void;
   onTitle?: (title: string) => void;
   insertTail = false;
+  private pendingAck = 0;
+  private ackTimer?: ReturnType<typeof setTimeout>;
 
   constructor(readonly id: number, parent: HTMLElement) {
     this.el = document.createElement("div");
@@ -24,19 +28,28 @@ export class TerminalTab {
     });
     this.term.loadAddon(this.fitAddon);
     this.term.open(this.el);
-    this.term.onData((data) => {
-      if (!data.startsWith("\x1b") || data.startsWith("\x1b[200~")) this.insertTail = false;
-      ptyWrite(id, data).catch(() => {});
-    });
+    const typed = () => (this.insertTail = false);
+    this.el.addEventListener("keydown", typed, true);
+    this.el.addEventListener("paste", typed, true);
+    this.term.onData((data) => ptyWrite(id, data).catch(() => {}));
     this.term.onResize(({ cols, rows }) => ptyResize(id, cols, rows).catch(() => {}));
     this.term.onTitleChange((title) => this.onTitle?.(title));
   }
 
   start(): Promise<void> {
     return ptySpawn(this.id, this.term.cols, this.term.rows, (bytes) => {
-      this.term.write(bytes, () => ptyAck(this.id, bytes.length).catch(() => {}));
+      this.term.write(bytes, () => this.ack(bytes.length));
       this.onOutput?.(bytes);
     }).catch((e) => this.term.write(`\r\nFailed to start shell: ${e}\r\n`));
+  }
+
+  private ack(bytes: number): void {
+    this.pendingAck += bytes;
+    this.ackTimer ??= setTimeout(() => {
+      ptyAck(this.id, this.pendingAck).catch(() => {});
+      this.pendingAck = 0;
+      this.ackTimer = undefined;
+    }, ACK_DELAY_MS);
   }
 
   show(): void {
@@ -71,6 +84,7 @@ export class TerminalTab {
   }
 
   dispose(): void {
+    clearTimeout(this.ackTimer);
     ptyKill(this.id);
     this.webgl?.dispose();
     this.term.dispose();

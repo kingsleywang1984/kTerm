@@ -37,7 +37,7 @@ impl Recognizer {
     }
 }
 
-pub fn clean_text(raw: &str) -> Option<String> {
+fn clean_text(raw: &str) -> Option<String> {
     let text = fast2s::convert(raw.trim());
     let key = normalize(&text);
     if key.is_empty() || HALLUCINATIONS.contains(&key.as_str()) {
