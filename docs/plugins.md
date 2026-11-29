@@ -20,7 +20,9 @@ plugins/<id>/
   <command>       or a prebuilt executable named by "command"
 ```
 
-Plugins in the repo are built and copied into `kTerm.app/Contents/Resources/plugins/<id>/` by `app/scripts/build-plugins.sh`. Personal plugins can live in `~/Library/Application Support/kterm/plugins/<id>/`; a personal plugin with the same id replaces the bundled one.
+Plugins in the repo are built and copied into `kTerm.app/Contents/Resources/plugins/<id>/` by `app/scripts/build-plugins.mjs`. Personal plugins can live in `<kTerm data dir>/plugins/<id>/` (on macOS `~/Library/Application Support/kterm/plugins/<id>/`); a personal plugin with the same id replaces the bundled one.
+
+On Windows, a `command` without an extension means `<command>.exe`.
 
 ## Manifest
 
@@ -30,7 +32,7 @@ Plugins in the repo are built and copied into `kTerm.app/Contents/Resources/plug
   "name": "Voice input",
   "command": "kterm-voice",
   "args": [],
-  "shortcuts": [{ "key": "Shift+M", "command": "toggle" }],
+  "shortcuts": [{ "key": "Mod+Shift+M", "command": "toggle" }],
   "capabilities": ["status", "insertText"]
 }
 ```
@@ -41,10 +43,18 @@ Plugins in the repo are built and copied into `kTerm.app/Contents/Resources/plug
 | `name` | Shown in messages. |
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
-| `shortcuts` | `key` is added to `⌘`: optional `Alt+` and/or `Shift+`, then one letter or digit. `command` is the name sent to the plugin. |
+| `shortcuts` | `key` (see below) and the `command` name sent to the plugin when it is pressed. |
 | `capabilities` | What the plugin may ask kTerm to do: `status`, `insertText`. |
 
-Shortcuts already used by kTerm (including the standard `⌘Q`, `⌘H`, `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘⇧Z`) or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
+### Shortcut keys
+
+A key is modifiers joined with `+`, then one key: a letter, a digit, `[`, `]`, `/`, `PageUp` or `PageDown`.
+
+- `Mod` is the platform's primary modifier: `⌘` on macOS, `Ctrl` elsewhere. Plugin keys must contain `Mod` and may add `Alt` and `Shift`.
+- On Linux and Windows a plugin key must also contain `Shift` and must not contain `Alt`, so plugins never take plain `Ctrl+<key>` from the shell, nor `Ctrl+Alt+…` (which is AltGr on Windows keyboards).
+- Explicit `Cmd` and `Ctrl` are reserved for kTerm's own defaults.
+
+Keys already used by kTerm (including the standard `⌘Q`, `⌘H`, `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘⇧Z` on macOS, `Ctrl+Shift+C` and `Ctrl+Shift+V` elsewhere) or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
 
 ## Protocol
 
@@ -71,6 +81,10 @@ Plugin → kTerm (stdout):
 
 Unknown message types and fields are ignored on both sides, so new ones can be added without breaking existing plugins. Messages for undeclared capabilities are dropped. Write diagnostics to stderr, not stdout.
 
+### Environment
+
+- `KTERM_DATA_DIR`: kTerm's data directory (on macOS `~/Library/Application Support/kterm`). Keep plugin files in a subfolder named after your plugin id (the bundled voice plugin keeps its older `models/` folder so existing downloads are reused). Use it instead of hard-coding platform paths.
+
 ## Lifecycle and exit
 
 - kTerm reads manifests and the config once at startup. Restart kTerm after changing either.
@@ -91,5 +105,5 @@ Enabling a third-party plugin is your decision to trust it: it runs as your user
 
 1. Add `plugins/<id>/` with `plugin.json`, a `README.md`, and either a `Cargo.toml` or a prebuilt executable.
 2. Keep it independent of kTerm's internals; the protocol above is the only interface.
-3. Add tests for the plugin's own logic, and make sure `app/scripts/build-plugins.sh` builds it.
+3. Add tests for the plugin's own logic, and make sure `app/scripts/build-plugins.mjs` builds it.
 4. Contributions are licensed under the repository's [LICENSE](../LICENSE) (MIT with the Commons Clause).
