@@ -69,8 +69,9 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     if manifest.id != folder {
         return Err(format!("id \"{}\" does not match folder \"{folder}\"", manifest.id));
     }
-    let command = Path::new(&manifest.command);
-    if command.is_absolute() || command.components().any(|c| matches!(c, Component::ParentDir)) {
+    let components: Vec<_> = Path::new(&manifest.command).components().collect();
+    let inside = components.iter().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if !inside || !components.iter().any(|c| matches!(c, Component::Normal(_))) {
         return Err("command must stay inside the plugin folder".into());
     }
     if let Some(unknown) = manifest.capabilities.iter().find(|c| !CAPABILITIES.contains(&c.as_str())) {
@@ -136,9 +137,14 @@ fn write_loop(mut stdin: ChildStdin, messages: mpsc::Receiver<String>) {
 #[derive(Default)]
 pub struct PluginHost {
     running: Arc<Mutex<HashMap<String, Running>>>,
+    data_dir: Option<PathBuf>,
 }
 
 impl PluginHost {
+    pub fn new(data_dir: Option<PathBuf>) -> Self {
+        Self { running: Arc::default(), data_dir }
+    }
+
     pub fn run(
         &self,
         manifest: &Manifest,
@@ -168,7 +174,11 @@ impl PluginHost {
         on_line: impl Fn(String) + Send + 'static,
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<Running, String> {
-        let mut child = Command::new(dir.join(&manifest.command))
+        let mut command = Command::new(crate::platform::executable(dir, &manifest.command));
+        if let Some(data_dir) = &self.data_dir {
+            command.env("KTERM_DATA_DIR", data_dir);
+        }
+        let mut child = command
             .args(&manifest.args)
             .current_dir(dir)
             .stdin(Stdio::piped())
@@ -233,9 +243,11 @@ impl PluginHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicI32, Ordering};
     use tempfile::TempDir;
 
+    #[cfg(unix)]
     fn wait_until(mut f: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
@@ -253,7 +265,7 @@ mod tests {
             "name": format!("{id} plugin"),
             "command": command,
             "args": [],
-            "shortcuts": [{ "key": "Shift+M", "command": "toggle" }],
+            "shortcuts": [{ "key": "Mod+Shift+M", "command": "toggle" }],
             "capabilities": caps,
         })
         .to_string()
@@ -266,6 +278,7 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
     fn script_plugin(root: &Path, script: &str, caps: &[&str]) -> (Manifest, PathBuf) {
         let dir = write_plugin(root, "demo", &manifest_json("demo", "run.sh", caps));
         let path = dir.join("run.sh");
@@ -281,7 +294,7 @@ mod tests {
         let m = load_manifest(&dir).unwrap();
         assert_eq!(m.id, "demo");
         assert_eq!(m.command, "bin/demo");
-        assert_eq!(m.shortcuts[0].key, "Shift+M");
+        assert_eq!(m.shortcuts[0].key, "Mod+Shift+M");
         assert_eq!(m.capabilities, ["status", "insertText"]);
     }
 
@@ -292,6 +305,17 @@ mod tests {
         assert!(load_manifest(&dir).is_err());
         let dir = write_plugin(root.path(), "abs", &manifest_json("abs", "/bin/sh", &[]));
         assert!(load_manifest(&dir).is_err());
+        let dir = write_plugin(root.path(), "colon", &manifest_json("colon", "bin/run:v2", &[]));
+        assert!(load_manifest(&dir).is_ok());
+        for (id, command) in [("empty", ""), ("dot", ".")] {
+            let dir = write_plugin(root.path(), id, &manifest_json(id, command, &[]));
+            assert!(load_manifest(&dir).is_err());
+        }
+        #[cfg(windows)]
+        for (id, command) in [("rooted", "\\Windows\\cmd.exe"), ("drive", "C:/Windows/cmd.exe")] {
+            let dir = write_plugin(root.path(), id, &manifest_json(id, command, &[]));
+            assert!(load_manifest(&dir).is_err());
+        }
     }
 
     #[test]
@@ -347,6 +371,7 @@ mod tests {
         assert!(allowed(&m, r#"{"type":"other"}"#));
     }
 
+    #[cfg(unix)]
     #[test]
     fn run_starts_once_and_forwards_commands() {
         let root = TempDir::new().unwrap();
@@ -362,6 +387,7 @@ mod tests {
         host.shutdown();
     }
 
+    #[cfg(unix)]
     #[test]
     fn focus_reaches_running_plugins() {
         let root = TempDir::new().unwrap();
@@ -375,6 +401,7 @@ mod tests {
         host.shutdown();
     }
 
+    #[cfg(unix)]
     #[test]
     fn plugin_not_reading_stdin_does_not_block() {
         let root = TempDir::new().unwrap();
@@ -389,16 +416,18 @@ mod tests {
         host.shutdown();
     }
 
+    #[cfg(unix)]
     fn count_processes(marker: &str) -> usize {
         let out = std::process::Command::new("pgrep").args(["-f", marker]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).lines().count()
     }
 
+    #[cfg(unix)]
     #[test]
     fn plugin_that_closes_stdout_is_still_tracked() {
         let root = TempDir::new().unwrap();
-        let marker = format!("kterm-closed-stdout-{}", std::process::id());
-        let (m, dir) = script_plugin(root.path(), &format!("exec >&-\nexec -a {marker} sleep 30"), &[]);
+        let marker = root.path().to_string_lossy().into_owned();
+        let (m, dir) = script_plugin(root.path(), "exec >&-\nsleep 30", &[]);
         let host = PluginHost::default();
         host.run(&m, &dir, "toggle", |_| {}, |_| {}).unwrap();
         assert!(wait_until(|| count_processes(&marker) == 1));
@@ -411,6 +440,7 @@ mod tests {
     }
 
 
+    #[cfg(unix)]
     #[test]
     fn non_utf8_output_does_not_stop_reading() {
         let root = TempDir::new().unwrap();
@@ -423,6 +453,20 @@ mod tests {
         host.shutdown();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn plugin_receives_data_dir() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), r#"echo "$KTERM_DATA_DIR"; sleep 5"#, &[]);
+        let host = PluginHost::new(Some(PathBuf::from("/data/kterm")));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.run(&m, &dir, "toggle", move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(wait_until(|| lines.lock().unwrap().first().map(String::as_str) == Some("/data/kterm")));
+        host.shutdown();
+    }
+
+    #[cfg(unix)]
     #[test]
     fn exit_reports_code() {
         let root = TempDir::new().unwrap();

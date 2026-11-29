@@ -1,4 +1,5 @@
 mod diff;
+mod platform;
 mod plugins;
 mod git;
 mod pty;
@@ -23,13 +24,13 @@ struct TabLocation {
 }
 
 fn shell_command(lang: Option<std::ffi::OsString>) -> CommandBuilder {
-    let mut cmd = CommandBuilder::new(std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()));
-    cmd.arg("-l");
+    let mut cmd = CommandBuilder::new(platform::default_shell());
+    cmd.args(platform::SHELL_ARGS);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "kTerm");
     cmd.env("LANG", lang.unwrap_or_else(|| "en_US.UTF-8".into()));
-    if let Ok(home) = std::env::var("HOME") {
+    if let Some(home) = std::env::home_dir() {
         cmd.cwd(home);
     }
     cmd
@@ -169,12 +170,12 @@ fn plugin_focus(focused: bool, host: State<PluginHost>) {
     host.focus(focused);
 }
 
-fn discover_plugins(app: &AppHandle) -> Plugins {
-    let (Ok(home), Ok(resources)) = (app.path().home_dir(), app.path().resource_dir()) else {
+fn discover_plugins(app: &AppHandle, home: Option<PathBuf>) -> Plugins {
+    let (Some(home), Ok(resources)) = (home, app.path().resource_dir()) else {
         return Plugins { found: Vec::new(), errors: vec!["plugins: cannot locate home or app resources".into()] };
     };
-    let search = [home.join("Library/Application Support/kterm/plugins"), resources.join("plugins")];
-    let (found, errors) = plugins::discover(&search, &home.join(".config/kterm/config.json"));
+    let search = [platform::data_dir(&home).join("plugins"), resources.join("plugins")];
+    let (found, errors) = plugins::discover(&search, &platform::config_dir(&home).join("config.json"));
     Plugins { found, errors }
 }
 
@@ -220,9 +221,10 @@ pub fn run() {
     tauri::Builder::default()
         .menu(app_menu)
         .manage(PtyManager::default())
-        .manage(PluginHost::default())
         .setup(|app| {
-            app.manage(discover_plugins(app.handle()));
+            let home = app.path().home_dir().ok();
+            app.manage(PluginHost::new(home.as_deref().map(platform::data_dir)));
+            app.manage(discover_plugins(app.handle(), home));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, plugins_list, plugin_command, plugin_focus, stress_mode, mark])

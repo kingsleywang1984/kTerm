@@ -446,6 +446,7 @@ mod tests {
         assert!(!text.contains('\x1b'));
     }
 
+    #[cfg(unix)]
     #[test]
     fn untracked_fifo_does_not_block_summary() {
         let dir = repo();

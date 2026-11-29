@@ -21,6 +21,7 @@ import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
 import { Binding, bindShortcuts, exitStatus, insertSpacing, stripControl } from "./plugins";
+import { coreBindings, detectPlatform, eventCode, reservedCodes } from "./shortcuts";
 import { Workspace, WorkspaceStore } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
@@ -46,26 +47,8 @@ const tabBar = new TabBar(document.getElementById("tabbar")!, {
 const statusBar = new StatusBar(document.getElementById("statusbar")!);
 let visibleId: number | undefined;
 let openToken = 0;
-const CORE_SHORTCUTS = new Set([
-  "⇧KeyT",
-  "KeyT",
-  "KeyW",
-  "⇧BracketLeft",
-  "⇧BracketRight",
-  "KeyD",
-  "KeyG",
-  "KeyR",
-  "KeyB",
-  ...Array.from({ length: 9 }, (_, i) => `Digit${i + 1}`),
-  "KeyQ",
-  "KeyH",
-  "KeyC",
-  "KeyV",
-  "KeyX",
-  "KeyA",
-  "KeyZ",
-  "⇧KeyZ",
-]);
+const platform = detectPlatform();
+const coreKeys = coreBindings(platform);
 const NOTICE_MS = 10000;
 let pluginBindings = new Map<string, Binding>();
 const pluginNames = new Map<string, string>();
@@ -174,7 +157,8 @@ function onPluginExit(id: string, code: number): void {
 async function loadPlugins(): Promise<void> {
   const { plugins, errors } = await pluginsList();
   plugins.forEach((p) => pluginNames.set(p.id, p.name));
-  const { bindings, conflicts } = bindShortcuts(plugins, CORE_SHORTCUTS);
+  const taken = new Set([...coreKeys.keys(), ...reservedCodes(platform)]);
+  const { bindings, conflicts } = bindShortcuts(plugins, platform, taken);
   pluginBindings = bindings;
   showNotices([...errors, ...conflicts]);
 }
@@ -304,32 +288,59 @@ function onKeyDown(e: KeyboardEvent): void {
     else closeDiff();
     return;
   }
-  if (!e.metaKey || e.ctrlKey) return;
-  const ws = store.active();
-  const tab = store.activeTerminal();
-  const key = `${e.altKey ? "⌥" : ""}${e.shiftKey ? "⇧" : ""}${e.code}`;
-  const binding = pluginBindings.get(key);
-  let handled = true;
-  if (key === "⇧KeyT") newWorkspace();
-  else if (key === "KeyT" && ws) newTerminal(ws.id);
-  else if (key === "KeyW" && tab) closeTerminal(tab.id);
-  else if (key === "⇧BracketLeft") cycleTerminal(-1);
-  else if (key === "⇧BracketRight") cycleTerminal(1);
-  else if (key === "KeyD" && tab) diffView ? closeDiff() : openTabDiff(tab);
-  else if (key === "KeyG" && tab) gitPanel ? closeGitPanel() : openGitPanel(tab);
-  else if (key === "KeyR" && diffView) diffView.refresh();
-  else if (key === "KeyB") diffView ? diffView.toggleFiles() : sidebarPanel.toggle();
-  else if (/^Digit[1-9]$/.test(key)) {
-    const target = store.byIndex(Number(key.slice(5)) - 1);
-    if (target) activateWorkspace(target.id);
-  } else if (binding) {
+  const code = eventCode(e);
+  const action = coreKeys.get(code);
+  const binding = pluginBindings.get(code);
+  let handled = action !== undefined && (runAction(action.id) || action.consumeOn === platform);
+  if (!handled && binding) {
     if (!e.repeat) pluginCommand(binding.id, binding.command).catch((err) => showNotices([String(err)]));
+    handled = true;
   }
-  else handled = false;
   if (handled) {
     e.preventDefault();
     e.stopPropagation();
   }
+}
+
+function runAction(id: string): boolean {
+  const ws = store.active();
+  const tab = store.activeTerminal();
+  const workspace = /^workspace([1-9])$/.exec(id);
+  if (workspace) {
+    const target = store.byIndex(Number(workspace[1]) - 1);
+    if (target) activateWorkspace(target.id);
+    return target !== undefined;
+  }
+  switch (id) {
+    case "newWorkspace":
+      newWorkspace();
+      return true;
+    case "newTerminal":
+      if (ws) newTerminal(ws.id);
+      return ws !== undefined;
+    case "closeTerminal":
+      if (tab) closeTerminal(tab.id);
+      return tab !== undefined;
+    case "previousTerminal":
+      cycleTerminal(-1);
+      return true;
+    case "nextTerminal":
+      cycleTerminal(1);
+      return true;
+    case "toggleDiff":
+      if (tab) diffView ? closeDiff() : openTabDiff(tab);
+      return tab !== undefined;
+    case "toggleGitPanel":
+      if (tab) gitPanel ? closeGitPanel() : openGitPanel(tab);
+      return tab !== undefined;
+    case "refreshDiff":
+      diffView?.refresh();
+      return diffView !== undefined;
+    case "toggleSidebar":
+      diffView ? diffView.toggleFiles() : sidebarPanel.toggle();
+      return true;
+  }
+  return false;
 }
 
 const sidebarPanel = new CollapsiblePanel(document.getElementById("sidebar-handle")!, document.getElementById("sidebar")!, 120, 600);

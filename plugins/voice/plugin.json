@@ -3,6 +3,6 @@
   "name": "Voice input",
   "command": "kterm-voice",
   "args": [],
-  "shortcuts": [{ "key": "Shift+M", "command": "toggle" }],
+  "shortcuts": [{ "key": "Mod+Shift+M", "command": "toggle" }],
   "capabilities": ["status", "insertText"]
 }
