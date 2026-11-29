@@ -11,7 +11,7 @@ Planned work, in order.
    - Plugins as sandboxed helper app bundles with their own entitlements (e.g. `com.apple.security.device.audio-input`, `network.client`): Apple-supported, but needs per-plugin signing and complicates building from source.
    - WebAssembly plugins (WASI, capability-based): strong isolation, but no native GPU/mic access, so not viable for voice-like plugins.
 
-6. **Linux/Windows port** — the code is structured for it (`platform.rs`, `shortcuts.ts`, CI). Known gaps: no cwd detection on Windows; the Edit menu's copy/paste accelerators may collide with terminal `Ctrl+C`/`Ctrl+V` on Linux/Windows (route copy/paste through `Ctrl+Shift+C/V` instead); packaging and install scripts are macOS-only (`install.sh`, `measure.sh`).
+6. **Linux/Windows port** — the code is structured for it (`platform.rs`, `shortcuts.ts`, CI). Known gaps: no cwd detection on Windows; the Edit menu's copy/paste accelerators may collide with terminal `Ctrl+C`/`Ctrl+V` on Linux/Windows (route copy/paste through `Ctrl+Shift+C/V` instead); packaging and install scripts are macOS-only (`install.sh`, `measure.sh`); on Linux, closing a tab whose shell left a background job that ignores SIGHUP keeps the PTY reader threads alive until that job exits (macOS revokes the terminal when the shell exits, Linux does not; needs an interruptible PTY read).
 
 Deferred minors:
 - Voice resampler drops fractional samples and has no phase carry across audio callback chunks.
