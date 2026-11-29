@@ -6,7 +6,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 - Status bar with the active terminal's path, branch and pinned worktree
 - Read-only, syntax-highlighted diff of a worktree or branch (`⌘D`)
 - Pick or pin a worktree/branch for a terminal (`⌘G`)
-- Plugins for optional features; the bundled voice plugin does local, mixed Chinese/English dictation (`⌘⇧M`)
+- Plugins for optional features; bundled: local, mixed Chinese/English dictation (`⌘⇧M`) and Claude Code usage in the status bar
 - Low memory over long uptimes: only the visible terminal holds a GPU renderer, PTY output is flow-controlled
 
 ## Platform support
@@ -23,7 +23,7 @@ pnpm install
 pnpm install:app   # builds kTerm.app and installs it to /Applications
 ```
 
-For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-tauri` and in `plugins/voice`.
+For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-tauri`, `app/kterm-send` and each `plugins/<id>`.
 
 ## Plugins
 
@@ -36,8 +36,9 @@ Optional features are plugins, disabled until you enable them in `~/.config/kter
 | Plugin | What it does |
 |---|---|
 | [voice](plugins/voice) | Local speech-to-text into the active terminal, mixed Chinese/English |
+| [claude-usage](plugins/claude-usage) | Claude Code session context and 5-hour/weekly usage in the status bar |
 
-To write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
+To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
 ## Shortcuts
 

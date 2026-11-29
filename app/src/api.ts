@@ -18,6 +18,7 @@ export const tabLocation = (id: number, withGit: boolean) => invoke<TabLocation 
 export type PluginManifest = {
   id: string;
   name: string;
+  label?: string;
   shortcuts: { key: string; command: string }[];
 };
 
@@ -29,6 +30,7 @@ export type StartupConfig = {
 };
 
 export const startupConfig = () => invoke<StartupConfig>("startup_config");
+export const startPlugins = () => invoke<string[]>("start_plugins");
 export const pluginCommand = (id: string, name: string) => invoke<void>("plugin_command", { id, name });
 export const pluginFocus = (focused: boolean) => invoke<void>("plugin_focus", { focused });
 export const stressMode = () => invoke<boolean>("stress_mode");

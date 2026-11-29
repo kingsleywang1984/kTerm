@@ -76,6 +76,35 @@ pub fn foreground_pid(_master: &dyn MasterPty) -> Option<i32> {
     None
 }
 
+#[cfg(unix)]
+pub fn listen_events(path: &Path, on_message: impl Fn(Vec<u8>) + Send + 'static) -> bool {
+    use std::io::Read;
+    const MAX_EVENT_BYTES: u64 = (1 << 20) + 4096;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path);
+    let Ok(listener) = std::os::unix::net::UnixListener::bind(path) else { return false };
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let mut bytes = Vec::new();
+            if stream.take(MAX_EVENT_BYTES).read_to_end(&mut bytes).is_ok() {
+                on_message(bytes);
+            }
+        }
+    });
+    true
+}
+
+#[cfg(not(unix))]
+pub fn listen_events(_path: &Path, _on_message: impl Fn(Vec<u8>) + Send + 'static) -> bool {
+    false
+}
+
 #[cfg(target_os = "macos")]
 pub fn process_cwd(pid: i32) -> Option<PathBuf> {
     let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
@@ -111,6 +140,20 @@ mod tests {
         assert_eq!(with_exe(PathBuf::from("p/run.cmd"), true), PathBuf::from("p/run.cmd"));
         assert_eq!(with_exe(PathBuf::from("p/tool-1.2"), true), PathBuf::from("p/tool-1.2.exe"));
         assert_eq!(with_exe(PathBuf::from("p/kterm-voice"), false), PathBuf::from("p/kterm-voice"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_socket_round_trip() {
+        use std::io::Write;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("k.sock");
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(listen_events(&path, move |bytes| tx.send(bytes).unwrap()));
+        let mut stream = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        stream.write_all(b"t\t1\n{}").unwrap();
+        drop(stream);
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), b"t\t1\n{}");
     }
 
     #[cfg(target_os = "macos")]
