@@ -1,0 +1,19 @@
+name: Voice plugin tests
+
+on:
+  push:
+    branches: [main]
+    paths: [plugins/voice/**, .github/workflows/plugin-voice.yml]
+  pull_request:
+    paths: [plugins/voice/**, .github/workflows/plugin-voice.yml]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/voice -> target
+      - run: cargo test --manifest-path plugins/voice/Cargo.toml
