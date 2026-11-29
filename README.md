@@ -9,6 +9,10 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 - Plugins for optional features; the bundled voice plugin does local, mixed Chinese/English dictation (`⌘⇧M`)
 - Low memory over long uptimes: only the visible terminal holds a GPU renderer, PTY output is flow-controlled
 
+## Platform support
+
+kTerm is developed and supported on macOS. The code keeps platform-specific parts in one place (`app/src-tauri/src/platform.rs`, the shortcut table in `app/src/shortcuts.ts`), and CI checks that it builds on Linux and Windows, but those platforms are not supported yet.
+
 ## Build from source
 
 Requirements: macOS on Apple Silicon, [Rust](https://rustup.rs), Node.js with pnpm, and `cmake` (`brew install cmake`).
@@ -36,6 +40,8 @@ Optional features are plugins, disabled until you enable them in `~/.config/kter
 To write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
 ## Shortcuts
+
+These are the macOS defaults. Other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …); the full table is in `app/src/shortcuts.ts`.
 
 | Shortcut | Action |
 |---|---|

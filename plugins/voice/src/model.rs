@@ -13,8 +13,11 @@ pub fn ensure_model(progress: impl Fn(u8)) -> Result<PathBuf, String> {
 }
 
 fn models_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    PathBuf::from(home).join("Library/Application Support/kterm/models")
+    std::env::var_os("KTERM_DATA_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join("Library/Application Support/kterm"))
+        .join("models")
 }
 
 fn part_path(path: &Path) -> PathBuf {
