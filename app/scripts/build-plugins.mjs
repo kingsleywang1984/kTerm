@@ -17,19 +17,27 @@ for (const entry of readdirSync(dist)) {
   if (entry !== ".gitkeep") rmSync(join(dist, entry), { recursive: true, force: true });
 }
 
+const cargoBuild = (dir, command) => {
+  execFileSync("cargo", ["build", "--release", "--manifest-path", join(dir, "Cargo.toml")], { stdio: "inherit" });
+  return join(dir, "target/release", command);
+};
+
+const install = (source, target) => {
+  mkdirSync(dirname(target), { recursive: true });
+  cpSync(source, target);
+  if (!windows) chmodSync(target, 0o755);
+};
+
 for (const id of existsSync(pluginsRoot) ? readdirSync(pluginsRoot) : []) {
   const dir = join(pluginsRoot, id);
   const manifest = join(dir, "plugin.json");
   if (!existsSync(manifest)) continue;
   const command = executable(JSON.parse(readFileSync(manifest, "utf8")).command);
-  let source = join(dir, command);
-  if (existsSync(join(dir, "Cargo.toml"))) {
-    execFileSync("cargo", ["build", "--release", "--manifest-path", join(dir, "Cargo.toml")], { stdio: "inherit" });
-    source = join(dir, "target/release", command);
-  }
-  const target = join(dist, id, command);
-  mkdirSync(dirname(target), { recursive: true });
+  const source = existsSync(join(dir, "Cargo.toml")) ? cargoBuild(dir, command) : join(dir, command);
+  mkdirSync(join(dist, id), { recursive: true });
   cpSync(manifest, join(dist, id, "plugin.json"));
-  cpSync(source, target);
-  if (!windows) chmodSync(target, 0o755);
+  install(source, join(dist, id, command));
 }
+
+const send = executable("kterm-send");
+install(cargoBuild(join(app, "kterm-send"), send), join(app, "src-tauri/helpers-dist", send));
