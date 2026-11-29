@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAPABILITIES: &[&str] = &["status", "insertText"];
+const CAPABILITIES: &[&str] = &["status", "notice", "insertText"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const MAX_PENDING_MESSAGES: usize = 64;
@@ -31,6 +31,18 @@ pub struct Manifest {
     pub shortcuts: Vec<Shortcut>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub startup: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+pub struct Event {
+    pub topic: String,
+    pub terminal: u32,
+    pub data: Box<serde_json::value::RawValue>,
 }
 
 #[derive(Deserialize, Default)]
@@ -60,10 +72,13 @@ struct PluginConfig {
 }
 
 #[derive(Serialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "camelCase")]
 enum ToPlugin<'a> {
     Command { name: &'a str },
     Focus { focused: bool },
+    Event { topic: &'a str, terminal: u32, data: &'a serde_json::value::RawValue },
+    TerminalClosed { terminal: u32 },
+    Startup,
 }
 
 #[derive(Deserialize)]
@@ -72,8 +87,20 @@ struct FromPlugin {
     kind: String,
 }
 
+fn valid_name(name: &str, extra: &[char]) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || extra.contains(&c))
+}
+
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    valid_name(id, &[])
+}
+
+pub fn parse_event(bytes: &[u8]) -> Option<Event> {
+    let newline = bytes.iter().position(|&b| b == b'\n')?;
+    let header = std::str::from_utf8(&bytes[..newline]).ok()?;
+    let (topic, terminal) = header.split_once('\t')?;
+    let data = serde_json::from_slice(&bytes[newline + 1..]).ok()?;
+    Some(Event { topic: topic.to_string(), terminal: terminal.parse().ok()?, data })
 }
 
 pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
@@ -90,6 +117,9 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     }
     if let Some(unknown) = manifest.capabilities.iter().find(|c| !CAPABILITIES.contains(&c.as_str())) {
         return Err(format!("unknown capability \"{unknown}\""));
+    }
+    if let Some(bad) = manifest.events.iter().find(|t| !valid_name(t, &['.'])) {
+        return Err(format!("invalid event topic \"{bad}\""));
     }
     Ok(manifest)
 }
@@ -168,6 +198,39 @@ impl PluginHost {
         on_line: impl Fn(String) + Send + 'static,
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
+        self.start_and_send(manifest, dir, &ToPlugin::Command { name: command }, on_line, on_exit)
+    }
+
+    pub fn start(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        on_line: impl Fn(String) + Send + 'static,
+        on_exit: impl FnOnce(i32) + Send + 'static,
+    ) -> Result<(), String> {
+        self.start_and_send(manifest, dir, &ToPlugin::Startup, on_line, on_exit)
+    }
+
+    pub fn deliver(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        event: &Event,
+        on_line: impl Fn(String) + Send + 'static,
+        on_exit: impl FnOnce(i32) + Send + 'static,
+    ) -> Result<(), String> {
+        let message = ToPlugin::Event { topic: &event.topic, terminal: event.terminal, data: &event.data };
+        self.start_and_send(manifest, dir, &message, on_line, on_exit)
+    }
+
+    fn start_and_send(
+        &self,
+        manifest: &Manifest,
+        dir: &Path,
+        message: &ToPlugin,
+        on_line: impl Fn(String) + Send + 'static,
+        on_exit: impl FnOnce(i32) + Send + 'static,
+    ) -> Result<(), String> {
         let mut running = self.running.lock().unwrap();
         if running.get(&manifest.id).is_some_and(|p| exit_code(&p.child).is_some()) {
             running.remove(&manifest.id);
@@ -175,7 +238,7 @@ impl PluginHost {
         if !running.contains_key(&manifest.id) {
             running.insert(manifest.id.clone(), self.spawn(manifest, dir, on_line, on_exit)?);
         }
-        let message = serde_json::to_string(&ToPlugin::Command { name: command }).map_err(|e| e.to_string())?;
+        let message = serde_json::to_string(message).map_err(|e| e.to_string())?;
         if let Some(plugin) = running.get(&manifest.id) {
             let _ = plugin.input.try_send(message);
         }
@@ -234,7 +297,15 @@ impl PluginHost {
     }
 
     pub fn focus(&self, focused: bool) {
-        let Ok(message) = serde_json::to_string(&ToPlugin::Focus { focused }) else { return };
+        self.broadcast(&ToPlugin::Focus { focused });
+    }
+
+    pub fn terminal_closed(&self, terminal: u32) {
+        self.broadcast(&ToPlugin::TerminalClosed { terminal });
+    }
+
+    fn broadcast(&self, message: &ToPlugin) {
+        let Ok(message) = serde_json::to_string(message) else { return };
         for plugin in self.running.lock().unwrap().values() {
             let _ = plugin.input.try_send(message.clone());
         }
@@ -422,6 +493,22 @@ mod tests {
         assert!(allowed(&m, r#"{"type":"status","text":"x"}"#));
         assert!(!allowed(&m, r#"{"type":"insertText","text":"rm -rf"}"#));
         assert!(allowed(&m, r#"{"type":"other"}"#));
+        assert!(!allowed(&m, r#"{"type":"notice","text":"x"}"#));
+        let noticing = write_plugin(root.path(), "noticing", &manifest_json("noticing", "noticing", &["notice"]));
+        assert!(allowed(&load_manifest(&noticing).unwrap(), r#"{"type":"notice","text":"x"}"#));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_plugins_receive_startup_message() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "while read l; do echo \"$l\"; done", &[]);
+        let host = PluginHost::default();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.start(&m, &dir, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(wait_until(|| lines.lock().unwrap().first().map(String::as_str) == Some(r#"{"type":"startup"}"#)));
+        host.shutdown();
     }
 
     #[cfg(unix)]
@@ -437,6 +524,45 @@ mod tests {
         }
         assert!(wait_until(|| lines.lock().unwrap().len() == 2));
         assert_eq!(lines.lock().unwrap()[0], r#"{"type":"command","name":"toggle"}"#);
+        host.shutdown();
+    }
+
+    #[test]
+    fn manifest_events_parse_and_bad_topics_are_rejected() {
+        let root = TempDir::new().unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&manifest_json("demo", "demo", &["status"])).unwrap();
+        json["events"] = serde_json::json!(["tool.statusline", "tool.session-end_2"]);
+        let dir = write_plugin(root.path(), "demo", &json.to_string());
+        assert_eq!(load_manifest(&dir).unwrap().events, ["tool.statusline", "tool.session-end_2"]);
+        json["events"] = serde_json::json!(["bad topic"]);
+        std::fs::write(dir.join("plugin.json"), json.to_string()).unwrap();
+        assert!(load_manifest(&dir).unwrap_err().contains("invalid event topic"));
+    }
+
+    #[test]
+    fn parse_event_reads_header_and_json() {
+        let event = parse_event(b"tool.statusline\t7\n{\"a\":1}").unwrap();
+        assert_eq!((event.topic.as_str(), event.terminal), ("tool.statusline", 7));
+        assert_eq!(event.data.get(), r#"{"a":1}"#);
+        assert!(parse_event(b"tool.statusline\n{}").is_none());
+        assert!(parse_event(b"tool.statusline\tx\n{}").is_none());
+        assert!(parse_event(b"tool.statusline\t7\nnot json").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_starts_plugin_and_delivers_it() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "while read l; do echo \"$l\"; done", &[]);
+        let host = PluginHost::default();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let event = parse_event(b"tool.statusline\t7\n{\"a\":1}").unwrap();
+        let sink = lines.clone();
+        host.deliver(&m, &dir, &event, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(wait_until(|| !lines.lock().unwrap().is_empty()));
+        assert_eq!(lines.lock().unwrap()[0], r#"{"type":"event","topic":"tool.statusline","terminal":7,"data":{"a":1}}"#);
+        host.terminal_closed(7);
+        assert!(wait_until(|| lines.lock().unwrap().iter().any(|l| l == r#"{"type":"terminalClosed","terminal":7}"#)));
         host.shutdown();
     }
 

@@ -25,6 +25,23 @@ input.rename { width: 100%; box-sizing: border-box; font: inherit; background: v
 .term { position: absolute; inset: 0; padding: 4px; display: none; }
 .term.active { display: block; }
 #statusbar { display: flex; gap: 16px; padding: 3px 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; white-space: nowrap; overflow: hidden; flex-shrink: 0; min-height: 15px; }
+#statusbar { align-items: center; container-type: inline-size; }
+#statusbar > span { flex-shrink: 0; }
+#statusbar > span:first-child { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#statusbar > .spacer { flex: 1 1 0; min-width: 0; }
+#statusbar > .separator { width: 1px; height: 11px; background: #3a3a3a; }
+#statusbar .item { display: inline-flex; align-items: center; gap: 5px; }
+#statusbar .item.ok { --level: #5fb3a1; }
+#statusbar .item.info { --level: #7aa2f7; }
+#statusbar .item.accent { --level: #bb9af7; }
+#statusbar .item.warn { --level: #d7a65f; }
+#statusbar .item.critical { --level: #e06c75; }
+#statusbar .ring { width: 11px; height: 11px; border-radius: 50%; background: conic-gradient(var(--level) calc(var(--p) * 1%), #333 0); -webkit-mask: radial-gradient(circle, transparent 3px, #000 3.5px); mask: radial-gradient(circle, transparent 3px, #000 3.5px); }
+#statusbar .label { color: #6f6f6f; font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; }
+#statusbar .value { color: var(--level); font-variant-numeric: tabular-nums; }
+#statusbar .hint { color: #5d5d5d; }
+#statusbar > .group { color: #9a9a9a; font-size: 10px; font-weight: 600; }
+@container (max-width: 720px) { #statusbar .hint { display: none; } }
 .diff-view { position: absolute; inset: 0; z-index: 10; background: var(--bg); display: flex; flex-direction: column; outline: none; }
 .diff-view header { display: flex; align-items: center; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .diff-title { font-weight: 600; }

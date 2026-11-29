@@ -1,0 +1,11 @@
+{
+  "id": "claude-usage",
+  "name": "Claude usage",
+  "label": "Claude",
+  "command": "kterm-claude-usage",
+  "args": [],
+  "shortcuts": [],
+  "capabilities": ["status", "notice"],
+  "startup": true,
+  "events": ["claude.statusline", "claude.sessionEnd", "claude-usage.setup", "claude-usage.setup-replace"]
+}

@@ -10,13 +10,15 @@ import {
   tabLocation,
   pluginCommand,
   pluginFocus,
+  startPlugins,
   startupConfig,
 } from "./api";
+import type { PluginManifest } from "./api";
 import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
 import { CollapsiblePanel } from "./resizer";
 import { Sidebar } from "./sidebar";
-import { StatusBar } from "./status-bar";
+import { PluginStatus, StatusBar, StatusItem } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
@@ -54,8 +56,9 @@ const consumed = alwaysConsumed(platform);
 let configPath = "";
 let shortcutsPanel: ShortcutsPanel | undefined;
 const NOTICE_MS = 10000;
-const pluginNames = new Map<string, string>();
-const pluginStatus = new Map<string, string>();
+const pluginManifests = new Map<string, PluginManifest>();
+const pluginStatus = new Map<string, PluginStatus>();
+const terminalStatus = new Map<number, Map<string, PluginStatus>>();
 let notices: string[] = [];
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -117,12 +120,15 @@ function render(): void {
 }
 
 function renderStatus(): void {
-  statusBar.render(store.activeTerminal(), [...notices, ...pluginStatus.values()]);
+  const tab = store.activeTerminal();
+  const local = tab ? [...(terminalStatus.get(tab.id)?.values() ?? [])] : [];
+  const global = [...pluginStatus].map(([id, status]) => ({ name: pluginManifests.get(id)?.label ?? pluginManifests.get(id)?.name ?? id, status }));
+  statusBar.render(tab, notices, local, global);
 }
 
-function showNotices(messages: string[]): void {
+function showNotices(messages: string[], mark = "⚠ "): void {
   if (messages.length === 0) return;
-  notices = [...new Set([...notices, ...messages.map((m) => `⚠ ${m}`)])];
+  notices = [...new Set([...notices, ...messages.map((m) => `${mark}${m}`)])];
   renderStatus();
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => {
@@ -142,24 +148,54 @@ function insertText(text: string): void {
 
 function onPluginMessage(id: string, line: string): void {
   const message = JSON.parse(line);
-  if (message.type === "status") {
-    if (message.text) pluginStatus.set(id, String(message.text));
-    else pluginStatus.delete(id);
-  }
+  if (message.type === "notice" && message.text) showNotices([String(message.text)], "");
   else if (message.type === "insertText") insertText(String(message.text ?? ""));
-  renderStatus();
+  else if (message.type === "status" && setPluginStatus(id, message.terminal, parseStatus(message))) renderStatus();
+}
+
+function parseStatus(message: { text?: unknown; items?: unknown }): PluginStatus | undefined {
+  if (Array.isArray(message.items)) {
+    const levels = ["ok", "info", "accent", "warn", "critical"];
+    const items: StatusItem[] = message.items
+      .filter((i) => typeof i?.label === "string")
+      .map((i) => ({
+        label: i.label,
+        percent: typeof i.percent === "number" ? i.percent : undefined,
+        level: levels.includes(i.level) ? i.level : "ok",
+        hint: typeof i.hint === "string" ? i.hint : undefined,
+      }));
+    return items.length ? items : undefined;
+  }
+  return message.text ? String(message.text) : undefined;
+}
+
+function put(statuses: Map<string, PluginStatus>, id: string, status: PluginStatus | undefined): void {
+  if (status === undefined) statuses.delete(id);
+  else statuses.set(id, status);
+}
+
+function setPluginStatus(id: string, terminal: unknown, status: PluginStatus | undefined): boolean {
+  if (typeof terminal !== "number") {
+    put(pluginStatus, id, status);
+    return true;
+  }
+  if (!terminals.has(terminal)) return false;
+  if (!terminalStatus.has(terminal)) terminalStatus.set(terminal, new Map());
+  put(terminalStatus.get(terminal)!, id, status);
+  return terminal === store.activeTerminal()?.id;
 }
 
 function onPluginExit(id: string, code: number): void {
-  const status = exitStatus(pluginStatus.get(id), code, pluginNames.get(id) ?? id);
-  if (status === undefined) pluginStatus.delete(id);
-  else pluginStatus.set(id, status);
+  for (const statuses of terminalStatus.values()) statuses.delete(id);
+  const last = pluginStatus.get(id);
+  const name = pluginManifests.get(id)?.name ?? id;
+  put(pluginStatus, id, exitStatus(typeof last === "string" ? last : undefined, code, name));
   renderStatus();
 }
 
 async function loadConfig(): Promise<void> {
   const config = await startupConfig();
-  config.plugins.forEach((p) => pluginNames.set(p.id, p.name));
+  config.plugins.forEach((p) => pluginManifests.set(p.id, p));
   shortcuts = resolveBindings(platform, config.plugins, config.shortcuts);
   configPath = config.configPath;
   showNotices([...config.errors, ...shortcuts.notices]);
@@ -207,6 +243,7 @@ function closeTerminal(id: number): void {
   }
   terminal.dispose();
   terminals.delete(id);
+  terminalStatus.delete(id);
   store.removeTerminal(id);
   if (!store.get(ws.id)) sidebar.remove(ws.id);
   if (store.all().length === 0) newWorkspace();
@@ -380,11 +417,18 @@ const sidebarPanel = new CollapsiblePanel(document.getElementById("sidebar-handl
 new ResizeObserver(() => visible()?.fit()).observe(container);
 window.addEventListener("keydown", onKeyDown, true);
 listen<number>("pty-exit", (e) => closeTerminal(e.payload));
-listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.payload.id, e.payload.line));
-listen<{ id: string; code: number }>("plugin-exit", (e) => onPluginExit(e.payload.id, e.payload.code));
+const pluginListeners = Promise.all([
+  listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.payload.id, e.payload.line)),
+  listen<{ id: string; code: number }>("plugin-exit", (e) => onPluginExit(e.payload.id, e.payload.code)),
+]);
 window.addEventListener("blur", () => pluginFocus(false).catch(() => {}));
 window.addEventListener("focus", () => pluginFocus(true).catch(() => {}));
-loadConfig().catch((e) => showNotices([String(e)]));
+loadConfig()
+  .catch((e) => showNotices([String(e)]))
+  .then(() => pluginListeners)
+  .then(startPlugins)
+  .then((errors) => showNotices(errors))
+  .catch((e) => showNotices([String(e)]));
 setTimeout(pollLocations, LOCATION_POLL_MS);
 homeDir()
   .then((home) => {
