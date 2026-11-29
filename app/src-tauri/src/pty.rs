@@ -127,22 +127,9 @@ impl PtyManager {
     }
 
     pub fn foreground_cwd(&self, id: u32) -> Option<PathBuf> {
-        let pid = self.sessions.lock().unwrap().get(&id)?.master.process_group_leader()?;
-        process_cwd(pid)
+        let pid = crate::platform::foreground_pid(&*self.sessions.lock().unwrap().get(&id)?.master)?;
+        crate::platform::process_cwd(pid)
     }
-}
-
-fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
-    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
-    let ret = unsafe {
-        libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut info as *mut _ as *mut libc::c_void, size)
-    };
-    if ret != size {
-        return None;
-    }
-    let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr() as *const libc::c_char) };
-    Some(PathBuf::from(path.to_str().ok()?))
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -188,7 +175,7 @@ fn batch_loop(rx: mpsc::Receiver<Vec<u8>>, flow: &Flow, on_data: impl Fn(Vec<u8>
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -251,7 +238,7 @@ mod tests {
         let mgr = PtyManager::default();
         collect(&mgr, 1, "cd /tmp && sleep 3");
         assert!(wait_until(Duration::from_secs(2), || {
-            mgr.foreground_cwd(1) == Some(PathBuf::from("/private/tmp"))
+            mgr.foreground_cwd(1) == std::fs::canonicalize("/tmp").ok()
         }));
     }
 

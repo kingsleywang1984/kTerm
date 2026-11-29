@@ -4,7 +4,7 @@ Local speech-to-text for kTerm. Mixed Chinese/English speech is recognised with 
 
 - Shortcut: `⌘⇧M` toggles listening. While listening, just speak and pause; no key needs to be held.
 - Listening pauses while the kTerm window is in the background and the microphone is released.
-- The model (~550 MB) is downloaded on first use to `~/Library/Application Support/kterm/models/`.
+- The model (~550 MB) is downloaded on first use to `$KTERM_DATA_DIR/models/` (on macOS `~/Library/Application Support/kterm/models/`).
 - Speech never leaves the machine.
 
 Enable it in `~/.config/kterm/config.json`, then restart kTerm:

@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "com.kterm.app",
   "build": {
-    "beforeDevCommand": "scripts/build-plugins.sh && pnpm dev",
+    "beforeDevCommand": "node scripts/build-plugins.mjs && pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "scripts/build-plugins.sh && pnpm build",
+    "beforeBuildCommand": "node scripts/build-plugins.mjs && pnpm build",
     "frontendDist": "../dist"
   },
   "app": {

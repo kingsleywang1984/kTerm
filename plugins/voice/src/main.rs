@@ -26,7 +26,12 @@ fn status(state: State, detail: &str) {
 
 fn exit_now(code: i32) -> ! {
     let _ = std::io::stdout().flush();
-    unsafe { libc::_exit(code) }
+    #[cfg(unix)]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 fn finish() -> ! {
