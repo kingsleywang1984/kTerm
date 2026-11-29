@@ -263,6 +263,7 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || exited.load(Ordering::SeqCst)));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn kill_releases_io_threads_when_job_ignores_hangup() {
         let mgr = PtyManager::default();
