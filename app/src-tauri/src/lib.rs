@@ -9,6 +9,7 @@ use diff::DiffTarget;
 use pty::PtyManager;
 use plugins::PluginHost;
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use tauri::Manager;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -24,13 +25,16 @@ struct TabLocation {
     branch: Option<String>,
 }
 
-fn shell_command(lang: Option<std::ffi::OsString>) -> CommandBuilder {
+fn shell_command(lang: Option<OsString>, env: &[(&str, OsString)]) -> CommandBuilder {
     let mut cmd = CommandBuilder::new(platform::default_shell());
     cmd.args(platform::SHELL_ARGS);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     cmd.env("TERM_PROGRAM", "kTerm");
     cmd.env("LANG", lang.unwrap_or_else(|| "en_US.UTF-8".into()));
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     if let Some(home) = std::env::home_dir() {
         cmd.cwd(home);
     }
@@ -45,16 +49,25 @@ fn pty_spawn(
     on_data: Channel<InvokeResponseBody>,
     app: AppHandle,
     ptys: State<PtyManager>,
+    events: State<EventChannel>,
 ) -> Result<(), String> {
+    let mut env = vec![("KTERM_TERMINAL_ID", OsString::from(id.to_string()))];
+    if let Some(socket) = &events.socket {
+        env.push(("KTERM_SOCKET", socket.into()));
+        if let Some(send) = &events.send {
+            env.push(("KTERM_SEND", send.into()));
+        }
+    }
     ptys.spawn(
         id,
-        shell_command(std::env::var_os("LANG")),
+        shell_command(std::env::var_os("LANG"), &env),
         cols,
         rows,
         move |bytes| {
             let _ = on_data.send(InvokeResponseBody::Raw(bytes));
         },
         move || {
+            app.state::<PluginHost>().terminal_closed(id);
             let _ = app.emit("pty-exit", id);
         },
     )
@@ -156,16 +169,11 @@ fn startup_config(plugins: State<Plugins>) -> StartupConfig {
     }
 }
 
-#[tauri::command]
-fn plugin_command(id: String, name: String, app: AppHandle, plugins: State<Plugins>, host: State<PluginHost>) -> Result<(), String> {
-    let (manifest, dir) = plugins.found.iter().find(|(m, _)| m.id == id).ok_or("unknown plugin")?;
-    let (lines, exits, filter) = (app.clone(), app, manifest.clone());
-    let (line_id, exit_id) = (id.clone(), id);
-    host.run(
-        manifest,
-        dir,
-        &name,
-        move |line| {
+fn plugin_callbacks(app: &AppHandle, manifest: &plugins::Manifest) -> (impl Fn(String) + Send + 'static, impl FnOnce(i32) + Send + 'static) {
+    let (lines, exits, filter) = (app.clone(), app.clone(), manifest.clone());
+    let (line_id, exit_id) = (manifest.id.clone(), manifest.id.clone());
+    (
+        move |line: String| {
             if plugins::allowed(&filter, &line) {
                 let _ = lines.emit("plugin-message", PluginMessage { id: line_id.clone(), line });
             }
@@ -174,6 +182,51 @@ fn plugin_command(id: String, name: String, app: AppHandle, plugins: State<Plugi
             let _ = exits.emit("plugin-exit", PluginExit { id: exit_id, code });
         },
     )
+}
+
+#[tauri::command]
+fn plugin_command(id: String, name: String, app: AppHandle, plugins: State<Plugins>, host: State<PluginHost>) -> Result<(), String> {
+    let (manifest, dir) = plugins.found.iter().find(|(m, _)| m.id == id).ok_or("unknown plugin")?;
+    let (on_line, on_exit) = plugin_callbacks(&app, manifest);
+    host.run(manifest, dir, &name, on_line, on_exit)
+}
+
+#[tauri::command]
+fn start_plugins(app: AppHandle, plugins: State<Plugins>, host: State<PluginHost>) -> Vec<String> {
+    plugins
+        .found
+        .iter()
+        .filter(|(m, _)| m.startup)
+        .filter_map(|(manifest, dir)| {
+            let (on_line, on_exit) = plugin_callbacks(&app, manifest);
+            host.start(manifest, dir, on_line, on_exit).err()
+        })
+        .collect()
+}
+
+struct EventChannel {
+    socket: Option<PathBuf>,
+    send: Option<PathBuf>,
+}
+
+fn start_event_channel(app: &AppHandle) -> EventChannel {
+    let socket = std::env::temp_dir().join(format!("kterm-{}.sock", std::process::id()));
+    let handle = app.clone();
+    let listening = platform::listen_events(&socket, move |bytes| {
+        let Some(event) = plugins::parse_event(&bytes) else { return };
+        let (found, host) = (handle.state::<Plugins>(), handle.state::<PluginHost>());
+        for (manifest, dir) in found.found.iter().filter(|(m, _)| m.events.contains(&event.topic)) {
+            let (on_line, on_exit) = plugin_callbacks(&handle, manifest);
+            let _ = host.deliver(manifest, dir, &event, on_line, on_exit);
+        }
+    });
+    let send = app
+        .path()
+        .resource_dir()
+        .ok()
+        .map(|resources| platform::executable(&resources.join("helpers"), "kterm-send"))
+        .filter(|path| path.exists());
+    EventChannel { socket: listening.then_some(socket), send }
 }
 
 #[tauri::command]
@@ -242,13 +295,17 @@ pub fn run() {
             let home = app.path().home_dir().ok();
             app.manage(PluginHost::new(home.as_deref().map(platform::data_dir)));
             app.manage(discover_plugins(app.handle(), home));
+            app.manage(start_event_channel(app.handle()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, startup_config, plugin_command, plugin_focus, stress_mode, mark])
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, startup_config, start_plugins, plugin_command, plugin_focus, stress_mode, mark])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(socket) = &app.state::<EventChannel>().socket {
+                    let _ = std::fs::remove_file(socket);
+                }
                 app.state::<PluginHost>().shutdown();
             }
         });
@@ -260,14 +317,15 @@ mod tests {
 
     #[test]
     fn shell_command_defaults_to_utf8_and_truecolor() {
-        let cmd = shell_command(None);
+        let cmd = shell_command(None, &[]);
         assert_eq!(cmd.get_env("LANG").and_then(|v| v.to_str()), Some("en_US.UTF-8"));
         assert_eq!(cmd.get_env("COLORTERM").and_then(|v| v.to_str()), Some("truecolor"));
     }
 
     #[test]
-    fn shell_command_keeps_existing_lang() {
-        let cmd = shell_command(Some("zh_CN.UTF-8".into()));
+    fn shell_command_keeps_existing_lang_and_adds_env() {
+        let cmd = shell_command(Some("zh_CN.UTF-8".into()), &[("KTERM_TERMINAL_ID", "7".into())]);
+        assert_eq!(cmd.get_env("KTERM_TERMINAL_ID").and_then(|v| v.to_str()), Some("7"));
         assert_eq!(cmd.get_env("LANG").and_then(|v| v.to_str()), Some("zh_CN.UTF-8"));
     }
 }

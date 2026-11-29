@@ -35,7 +35,8 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "plugins-dist/": "plugins/"
+      "plugins-dist/": "plugins/",
+      "helpers-dist/": "helpers/"
     }
   }
 }
