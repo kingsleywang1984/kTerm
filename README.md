@@ -11,7 +11,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 
 ## Platform support
 
-kTerm is developed and supported on macOS. The code keeps platform-specific parts in one place (`app/src-tauri/src/platform.rs`, the shortcut table in `app/src/shortcuts.ts`), and CI checks that it builds on Linux and Windows, but those platforms are not supported yet.
+kTerm is developed and supported on macOS. The code keeps platform-specific parts in one place (`app/src-tauri/src/platform.rs`, the shortcut table in `app/src/shortcuts.ts`), and CI builds it on macOS, Linux and Windows, but only macOS is supported for now.
 
 ## Build from source
 
@@ -41,7 +41,7 @@ To write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
 ## Shortcuts
 
-These are the macOS defaults. Other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …); the full table is in `app/src/shortcuts.ts`.
+Press `⌘/` in kTerm to see every shortcut, including plugin shortcuts and your changes. The table below lists the macOS defaults; other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …), see `app/src/shortcuts.ts`.
 
 | Shortcut | Action |
 |---|---|
@@ -49,15 +49,33 @@ These are the macOS defaults. Other platforms follow Linux terminal conventions 
 | `⌘⇧T` | New workspace |
 | `⌘W` | Close the current terminal (closing the last one closes the workspace) |
 | `⌘1` – `⌘9` | Switch workspace |
+| `⌘⌥1` – `⌘⌥9` | Jump to terminal tab N of the current workspace |
 | `⌘⇧[` / `⌘⇧]` | Previous / next terminal tab |
 | `⌘D` | Toggle the diff view for the current terminal |
 | `⌘G` | Git panel: pick a worktree or branch to pin to this terminal |
 | `⌘R` | Refresh the diff view |
 | `⌘B` | Collapse / expand the left panel |
 | `⌘⇧M` | Toggle voice input (voice plugin) |
-| `Esc` | Close the diff view or git panel |
+| `⌘/` | Show all shortcuts |
+| `Esc` | Close the shortcut list, git panel or diff view |
 
 Double-click a workspace or tab name to rename it.
+
+### Changing shortcuts
+
+Add a `shortcuts` object to `~/.config/kterm/config.json` and restart kTerm. Use the action names shown in the `⌘/` list (`<plugin>.<command>` for plugin shortcuts); an empty string disables a shortcut:
+
+```json
+{
+  "shortcuts": {
+    "toggleDiff": "Mod+Shift+D",
+    "voice.toggle": "Mod+Alt+V",
+    "closeTerminal": ""
+  }
+}
+```
+
+Keys are modifiers (`Mod` = `⌘` on macOS / `Ctrl` elsewhere, `Cmd`, `Ctrl`, `Alt`, `Shift`) plus a letter, digit, `[`, `]`, `/`, `PageUp` or `PageDown`, and must include `Mod`, `Cmd`, `Ctrl` or `Alt`. Action names: `newTerminal`, `newWorkspace`, `closeTerminal`, `previousTerminal`, `nextTerminal`, `toggleDiff`, `toggleGitPanel`, `refreshDiff`, `toggleSidebar`, `showShortcuts`, `workspace1`–`workspace9`, `terminal1`–`terminal9`. A key you set takes precedence over a default (a default that loses its key is disabled); kTerm actions take precedence over plugins. Invalid or conflicting entries are reported in the status bar at startup.
 
 ## License
 

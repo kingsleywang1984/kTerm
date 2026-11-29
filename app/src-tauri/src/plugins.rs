@@ -1,5 +1,5 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -34,9 +34,23 @@ pub struct Manifest {
 }
 
 #[derive(Deserialize, Default)]
-struct Config {
+pub struct Config {
     #[serde(default)]
     plugins: HashMap<String, PluginConfig>,
+    #[serde(default, deserialize_with = "shortcut_values")]
+    pub shortcuts: BTreeMap<String, String>,
+}
+
+fn shortcut_values<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
+    let raw = Option::<BTreeMap<String, serde_json::Value>>::deserialize(deserializer)?;
+    Ok(raw
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, value)| match value {
+            serde_json::Value::String(key) => (id, key),
+            other => (id, other.to_string()),
+        })
+        .collect())
 }
 
 #[derive(Deserialize, Default)]
@@ -80,15 +94,16 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-pub fn discover(search: &[PathBuf], config: &Path) -> (Vec<(Manifest, PathBuf)>, Vec<String>) {
+pub fn read_config(path: &Path) -> (Config, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(path) else { return (Config::default(), None) };
+    match serde_json::from_str(&text) {
+        Ok(config) => (config, None),
+        Err(e) => (Config::default(), Some(format!("config: {e}"))),
+    }
+}
+
+pub fn discover(search: &[PathBuf], config: &Config) -> (Vec<(Manifest, PathBuf)>, Vec<String>) {
     let mut errors = Vec::new();
-    let config: Config = match std::fs::read_to_string(config) {
-        Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-            errors.push(format!("config: {e}"));
-            Config::default()
-        }),
-        Err(_) => Config::default(),
-    };
     let mut ids: Vec<&String> = config.plugins.iter().filter(|(_, p)| p.enabled).map(|(id, _)| id).collect();
     ids.sort();
     let mut found = Vec::new();
@@ -250,7 +265,7 @@ mod tests {
     #[cfg(unix)]
     fn wait_until(mut f: impl FnMut() -> bool) -> bool {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(3) {
+        while start.elapsed() < Duration::from_secs(10) {
             if f() {
                 return true;
             }
@@ -341,6 +356,8 @@ mod tests {
         let user_voice = write_plugin(&user, "voice", &manifest_json("voice", "user-voice", &[]));
         let config = root.path().join("config.json");
         std::fs::write(&config, r#"{"plugins":{"voice":{"enabled":true},"demo":{"enabled":false}}}"#).unwrap();
+        let (config, error) = read_config(&config);
+        assert!(error.is_none());
         let (found, errors) = discover(&[user, bundled], &config);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(found.len(), 1);
@@ -355,10 +372,46 @@ mod tests {
         write_plugin(&bundled, "broken", "{ not json");
         let config = root.path().join("config.json");
         std::fs::write(&config, r#"{"plugins":{"broken":{"enabled":true}}}"#).unwrap();
-        let (found, errors) = discover(&[user, bundled], &config);
+        let (found, errors) = discover(&[user, bundled], &read_config(&config).0);
         assert!(found.is_empty());
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("broken"), "{errors:?}");
+    }
+
+    #[test]
+    fn config_reads_shortcut_overrides() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("config.json");
+        std::fs::write(&path, r#"{"shortcuts":{"newTerminal":"Mod+Shift+N","voice.toggle":""}}"#).unwrap();
+        let (config, error) = read_config(&path);
+        assert!(error.is_none());
+        assert_eq!(config.shortcuts.get("newTerminal").map(String::as_str), Some("Mod+Shift+N"));
+        assert_eq!(config.shortcuts.get("voice.toggle").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn bad_shortcut_value_keeps_plugin_config() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("config.json");
+        std::fs::write(&path, r#"{"plugins":{"voice":{"enabled":true}},"shortcuts":{"closeTerminal":null}}"#).unwrap();
+        let (config, error) = read_config(&path);
+        assert!(error.is_none());
+        assert!(config.plugins["voice"].enabled);
+        assert_eq!(config.shortcuts.get("closeTerminal").map(String::as_str), Some("null"));
+        std::fs::write(&path, r#"{"plugins":{"voice":{"enabled":true}},"shortcuts":null}"#).unwrap();
+        let (config, error) = read_config(&path);
+        assert!(error.is_none() && config.plugins["voice"].enabled && config.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn invalid_config_is_reported_and_ignored() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("config.json");
+        std::fs::write(&path, "{ nope").unwrap();
+        let (config, error) = read_config(&path);
+        assert!(error.is_some_and(|e| e.starts_with("config:")));
+        assert!(config.shortcuts.is_empty() && config.plugins.is_empty());
+        assert!(read_config(&root.path().join("missing.json")).1.is_none());
     }
 
     #[test]

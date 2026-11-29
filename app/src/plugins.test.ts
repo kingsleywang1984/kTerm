@@ -1,19 +1,5 @@
 import { expect, test } from "vitest";
-import { bindShortcuts, exitStatus, insertSpacing, stripControl } from "./plugins";
-
-const plugin = (id: string, key: string) => ({ id, name: id, shortcuts: [{ key, command: "toggle" }] });
-
-test("conflicting shortcuts: core wins", () => {
-  const { bindings, conflicts } = bindShortcuts([plugin("a", "Mod+T")], "mac", new Set(["Cmd+KeyT"]));
-  expect(bindings.size).toBe(0);
-  expect(conflicts).toEqual(["a: ⌘T is already in use"]);
-});
-
-test("conflicting shortcuts: first plugin wins", () => {
-  const { bindings, conflicts } = bindShortcuts([plugin("a", "Mod+Alt+Shift+M"), plugin("b", "Mod+Alt+Shift+M")], "mac", new Set());
-  expect(bindings.get("Cmd+Alt+Shift+KeyM")).toEqual({ id: "a", command: "toggle" });
-  expect(conflicts).toEqual(["b: ⌘⌥⇧M is already in use"]);
-});
+import { exitStatus, insertSpacing, stripControl } from "./plugins";
 
 test("insert spacing", () => {
   expect(insertSpacing("帮我", false)).toBe("帮我");

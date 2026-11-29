@@ -54,7 +54,9 @@ A key is modifiers joined with `+`, then one key: a letter, a digit, `[`, `]`, `
 - On Linux and Windows a plugin key must also contain `Shift` and must not contain `Alt`, so plugins never take plain `Ctrl+<key>` from the shell, nor `Ctrl+Alt+…` (which is AltGr on Windows keyboards).
 - Explicit `Cmd` and `Ctrl` are reserved for kTerm's own defaults.
 
-Keys already used by kTerm (including the standard `⌘Q`, `⌘H`, `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘⇧Z` on macOS, `Ctrl+Shift+C` and `Ctrl+Shift+V` elsewhere) or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
+Users can rebind or disable a plugin shortcut in their config as `"<id>.<command>": "<key>"` (see the README).
+
+Keys already used by kTerm (including the standard `⌘Q`, `⌘H`, `⌘C`, `⌘V`, `⌘X`, `⌘A`, `⌘Z`, `⌘⇧Z` on macOS, `Ctrl+Q`, `Ctrl+C`, `Ctrl+V`, `Ctrl+X`, `Ctrl+A`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Shift+C` and `Ctrl+Shift+V` elsewhere) or by an earlier plugin are ignored and reported in the status bar. Invalid manifests are skipped and reported the same way.
 
 ## Protocol
 
