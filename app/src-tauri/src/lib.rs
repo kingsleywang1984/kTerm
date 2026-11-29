@@ -8,6 +8,7 @@ use portable_pty::CommandBuilder;
 use diff::DiffTarget;
 use pty::PtyManager;
 use plugins::PluginHost;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use tauri::Manager;
 use tauri::ipc::{Channel, InvokeResponseBody};
@@ -120,12 +121,17 @@ async fn git_targets(root: String) -> Result<Vec<git::GitTarget>, String> {
 struct Plugins {
     found: Vec<(plugins::Manifest, PathBuf)>,
     errors: Vec<String>,
+    shortcuts: BTreeMap<String, String>,
+    config_path: String,
 }
 
 #[derive(Serialize)]
-struct PluginList {
+#[serde(rename_all = "camelCase")]
+struct StartupConfig {
     plugins: Vec<plugins::Manifest>,
     errors: Vec<String>,
+    shortcuts: BTreeMap<String, String>,
+    config_path: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -141,8 +147,13 @@ struct PluginExit {
 }
 
 #[tauri::command]
-fn plugins_list(plugins: State<Plugins>) -> PluginList {
-    PluginList { plugins: plugins.found.iter().map(|(m, _)| m.clone()).collect(), errors: plugins.errors.clone() }
+fn startup_config(plugins: State<Plugins>) -> StartupConfig {
+    StartupConfig {
+        plugins: plugins.found.iter().map(|(m, _)| m.clone()).collect(),
+        errors: plugins.errors.clone(),
+        shortcuts: plugins.shortcuts.clone(),
+        config_path: plugins.config_path.clone(),
+    }
 }
 
 #[tauri::command]
@@ -172,11 +183,17 @@ fn plugin_focus(focused: bool, host: State<PluginHost>) {
 
 fn discover_plugins(app: &AppHandle, home: Option<PathBuf>) -> Plugins {
     let (Some(home), Ok(resources)) = (home, app.path().resource_dir()) else {
-        return Plugins { found: Vec::new(), errors: vec!["plugins: cannot locate home or app resources".into()] };
+        let errors = vec!["plugins: cannot locate home or app resources".into()];
+        return Plugins { found: Vec::new(), errors, shortcuts: BTreeMap::new(), config_path: String::new() };
     };
+    let config_path = platform::config_dir(&home).join("config.json");
+    let (config, config_error) = plugins::read_config(&config_path);
     let search = [platform::data_dir(&home).join("plugins"), resources.join("plugins")];
-    let (found, errors) = plugins::discover(&search, &platform::config_dir(&home).join("config.json"));
-    Plugins { found, errors }
+    let (found, mut errors) = plugins::discover(&search, &config);
+    if let Some(error) = config_error {
+        errors.insert(0, error);
+    }
+    Plugins { found, errors, shortcuts: config.shortcuts, config_path: config_path.to_string_lossy().into_owned() }
 }
 
 #[tauri::command]
@@ -227,7 +244,7 @@ pub fn run() {
             app.manage(discover_plugins(app.handle(), home));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, plugins_list, plugin_command, plugin_focus, stress_mode, mark])
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, startup_config, plugin_command, plugin_focus, stress_mode, mark])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
