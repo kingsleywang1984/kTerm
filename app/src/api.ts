@@ -21,7 +21,14 @@ export type PluginManifest = {
   shortcuts: { key: string; command: string }[];
 };
 
-export const pluginsList = () => invoke<{ plugins: PluginManifest[]; errors: string[] }>("plugins_list");
+export type StartupConfig = {
+  plugins: PluginManifest[];
+  errors: string[];
+  shortcuts: Record<string, string>;
+  configPath: string;
+};
+
+export const startupConfig = () => invoke<StartupConfig>("startup_config");
 export const pluginCommand = (id: string, name: string) => invoke<void>("plugin_command", { id, name });
 export const pluginFocus = (focused: boolean) => invoke<void>("plugin_focus", { focused });
 export const stressMode = () => invoke<boolean>("stress_mode");

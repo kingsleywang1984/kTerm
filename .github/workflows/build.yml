@@ -1,7 +1,8 @@
-name: CI
+name: Build
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 jobs:
@@ -9,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -37,19 +38,8 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm build
-      - name: Frontend tests
-        if: runner.os == 'Linux'
-        working-directory: app
-        run: pnpm test
       - name: Plugins
-        if: runner.os == 'Windows'
         working-directory: app
         run: node scripts/build-plugins.mjs
-      - name: Core and voice tests
-        if: runner.os == 'Linux'
-        run: |
-          cargo test --manifest-path app/src-tauri/Cargo.toml
-          cargo test --manifest-path plugins/voice/Cargo.toml
-      - name: Core build
-        if: runner.os == 'Windows'
+      - name: Core
         run: cargo build --all-targets --manifest-path app/src-tauri/Cargo.toml

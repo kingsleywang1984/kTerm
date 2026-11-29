@@ -10,7 +10,7 @@ import {
   tabLocation,
   pluginCommand,
   pluginFocus,
-  pluginsList,
+  startupConfig,
 } from "./api";
 import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
@@ -20,8 +20,9 @@ import { StatusBar } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
-import { Binding, bindShortcuts, exitStatus, insertSpacing, stripControl } from "./plugins";
-import { coreBindings, detectPlatform, eventCode, reservedCodes } from "./shortcuts";
+import { exitStatus, insertSpacing, stripControl } from "./plugins";
+import { ShortcutsPanel } from "./shortcuts-panel";
+import { alwaysConsumed, detectPlatform, eventCode, resolveBindings } from "./shortcuts";
 import { Workspace, WorkspaceStore } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
@@ -48,9 +49,11 @@ const statusBar = new StatusBar(document.getElementById("statusbar")!);
 let visibleId: number | undefined;
 let openToken = 0;
 const platform = detectPlatform();
-const coreKeys = coreBindings(platform);
+let shortcuts = resolveBindings(platform, [], {});
+const consumed = alwaysConsumed(platform);
+let configPath = "";
+let shortcutsPanel: ShortcutsPanel | undefined;
 const NOTICE_MS = 10000;
-let pluginBindings = new Map<string, Binding>();
 const pluginNames = new Map<string, string>();
 const pluginStatus = new Map<string, string>();
 let notices: string[] = [];
@@ -107,7 +110,7 @@ function render(): void {
     visible()?.show();
     if (tab) refreshLocation(tab).then((changed) => changed && render());
   }
-  if (!diffView && !gitPanel && !(document.activeElement instanceof HTMLInputElement)) visible()?.focus();
+  if (!(document.activeElement instanceof HTMLInputElement)) focusTerminal();
   sidebar.setActive(ws?.id);
   tabBar.render(ws);
   renderStatus();
@@ -154,13 +157,30 @@ function onPluginExit(id: string, code: number): void {
   renderStatus();
 }
 
-async function loadPlugins(): Promise<void> {
-  const { plugins, errors } = await pluginsList();
-  plugins.forEach((p) => pluginNames.set(p.id, p.name));
-  const taken = new Set([...coreKeys.keys(), ...reservedCodes(platform)]);
-  const { bindings, conflicts } = bindShortcuts(plugins, platform, taken);
-  pluginBindings = bindings;
-  showNotices([...errors, ...conflicts]);
+async function loadConfig(): Promise<void> {
+  const config = await startupConfig();
+  config.plugins.forEach((p) => pluginNames.set(p.id, p.name));
+  shortcuts = resolveBindings(platform, config.plugins, config.shortcuts);
+  configPath = config.configPath;
+  showNotices([...config.errors, ...shortcuts.notices]);
+}
+
+function focusTerminal(): void {
+  if (!diffView && !gitPanel && !shortcutsPanel) visible()?.focus();
+}
+
+function toggleShortcuts(): void {
+  if (shortcutsPanel) closeShortcuts();
+  else {
+    openToken++;
+    shortcutsPanel = new ShortcutsPanel(document.body, shortcuts.entries, configPath);
+  }
+}
+
+function closeShortcuts(): void {
+  shortcutsPanel?.dispose();
+  shortcutsPanel = undefined;
+  focusTerminal();
 }
 
 function activateWorkspace(id: number): void {
@@ -208,7 +228,7 @@ function closeDiff(): void {
   if (!diffView) return;
   diffView.dispose();
   diffView = undefined;
-  visible()?.focus();
+  focusTerminal();
 }
 
 let gitPanel: GitPanel | undefined;
@@ -216,7 +236,7 @@ let gitPanel: GitPanel | undefined;
 function closeGitPanel(): void {
   gitPanel?.dispose();
   gitPanel = undefined;
-  if (!diffView) visible()?.focus();
+  focusTerminal();
 }
 
 async function openGitPanel(tab: TabInfo): Promise<void> {
@@ -282,20 +302,24 @@ function cycleTerminal(delta: number): void {
 
 function onKeyDown(e: KeyboardEvent): void {
   if (e.key === "Escape") openToken++;
-  if (e.key === "Escape" && (gitPanel || diffView)) {
+  if (e.key === "Escape" && (shortcutsPanel || gitPanel || diffView)) {
     e.preventDefault();
-    if (gitPanel) closeGitPanel();
+    if (shortcutsPanel) closeShortcuts();
+    else if (gitPanel) closeGitPanel();
     else closeDiff();
     return;
   }
   const code = eventCode(e);
-  const action = coreKeys.get(code);
-  const binding = pluginBindings.get(code);
-  let handled = action !== undefined && (runAction(action.id) || action.consumeOn === platform);
-  if (!handled && binding) {
+  const binding = shortcuts.bindings.get(code);
+  if (shortcutsPanel && binding && !(binding.kind === "core" && binding.id === "showShortcuts")) closeShortcuts();
+  let handled = false;
+  if (binding?.kind === "core") {
+    handled = runAction(binding.id);
+  } else if (binding) {
     if (!e.repeat) pluginCommand(binding.id, binding.command).catch((err) => showNotices([String(err)]));
     handled = true;
   }
+  handled ||= consumed.has(code);
   if (handled) {
     e.preventDefault();
     e.stopPropagation();
@@ -305,6 +329,12 @@ function onKeyDown(e: KeyboardEvent): void {
 function runAction(id: string): boolean {
   const ws = store.active();
   const tab = store.activeTerminal();
+  const terminal = /^terminal([1-9])$/.exec(id);
+  if (terminal) {
+    const target = ws?.tabs.list()[Number(terminal[1]) - 1];
+    if (target) activateTerminal(target.id);
+    return target !== undefined;
+  }
   const workspace = /^workspace([1-9])$/.exec(id);
   if (workspace) {
     const target = store.byIndex(Number(workspace[1]) - 1);
@@ -336,6 +366,9 @@ function runAction(id: string): boolean {
     case "refreshDiff":
       diffView?.refresh();
       return diffView !== undefined;
+    case "showShortcuts":
+      toggleShortcuts();
+      return true;
     case "toggleSidebar":
       diffView ? diffView.toggleFiles() : sidebarPanel.toggle();
       return true;
@@ -351,7 +384,7 @@ listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.
 listen<{ id: string; code: number }>("plugin-exit", (e) => onPluginExit(e.payload.id, e.payload.code));
 window.addEventListener("blur", () => pluginFocus(false).catch(() => {}));
 window.addEventListener("focus", () => pluginFocus(true).catch(() => {}));
-loadPlugins().catch((e) => showNotices([String(e)]));
+loadConfig().catch((e) => showNotices([String(e)]));
 setTimeout(pollLocations, LOCATION_POLL_MS);
 homeDir()
   .then((home) => {
