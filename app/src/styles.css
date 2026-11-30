@@ -14,13 +14,18 @@ input.rename { width: 100%; box-sizing: border-box; font: inherit; background: v
 .diff-body .resize-handle { background: var(--border); }
 .resize-handle:hover { background: #007acc; }
 #workspaces { list-style: none; margin: 0; padding: 8px 6px; flex: 1; overflow-y: auto; }
-#workspaces li { padding: 6px 8px; border-radius: 4px; cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#workspaces li { display: flex; align-items: center; padding: 6px 8px; border-radius: 4px; cursor: pointer; overflow: hidden; white-space: nowrap; }
 #workspaces li.active { background: var(--active); }
+#workspaces li .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 #main { flex: 1; min-width: 0; display: flex; padding: 8px 8px 8px 4px; }
 #card { flex: 1; min-width: 0; display: flex; flex-direction: column; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
 #tabbar { display: flex; gap: 2px; padding: 4px 6px 0; border-bottom: 1px solid var(--border); overflow-x: auto; flex-shrink: 0; }
-#tabbar .tab { padding: 5px 12px; border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); white-space: nowrap; max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
+#tabbar .tab { display: flex; align-items: center; padding: 5px 12px; border-radius: 6px 6px 0 0; cursor: pointer; color: var(--muted); white-space: nowrap; max-width: 200px; overflow: hidden; }
 #tabbar .tab.active { background: var(--active); color: var(--text); }
+#tabbar .tab > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.badge { display: none; width: 7px; height: 7px; border-radius: 50%; margin-left: 6px; flex-shrink: 0; }
+.badge.done { display: inline-block; background: #4fc1ff; }
+.badge.waiting { display: inline-block; background: #d7a65f; }
 #terminals { flex: 1; position: relative; min-height: 0; }
 .term { position: absolute; inset: 0; padding: 4px; display: none; }
 .term.active { display: block; }

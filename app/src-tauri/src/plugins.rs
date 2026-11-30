@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAPABILITIES: &[&str] = &["status", "notice", "insertText"];
+const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge"];
+const RESERVED_IDS: &[&str] = &["plugins", "shortcuts", "reload", "send", "help", "completions", "complete", "commands"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const MAX_PENDING_MESSAGES: usize = 64;
@@ -40,6 +41,27 @@ pub struct Manifest {
     pub label: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
+    #[serde(default)]
+    pub commands: Vec<PluginCommand>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PluginCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+impl Manifest {
+    pub fn subscribes(&self, topic: &str) -> bool {
+        self.events.iter().any(|e| e == topic)
+            || topic
+                .strip_prefix(self.id.as_str())
+                .and_then(|rest| rest.strip_prefix('.'))
+                .is_some_and(|name| self.commands.iter().any(|c| c.name == name))
+    }
 }
 
 pub struct Found {
@@ -137,6 +159,9 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     let text = std::fs::read_to_string(dir.join("plugin.json")).map_err(|e| e.to_string())?;
     let manifest: Manifest = serde_json::from_str(&text).map_err(|e| format!("invalid plugin.json: {e}"))?;
     let folder = dir.file_name().and_then(|f| f.to_str()).unwrap_or_default();
+    if RESERVED_IDS.contains(&manifest.id.as_str()) {
+        return Err(format!("id \"{}\" is reserved for a kterm command", manifest.id));
+    }
     if manifest.id != folder {
         return Err(format!("id \"{}\" does not match folder \"{folder}\"", manifest.id));
     }
@@ -147,6 +172,9 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     }
     if let Some(unknown) = manifest.capabilities.iter().find(|c| !CAPABILITIES.contains(&c.as_str())) {
         return Err(format!("unknown capability \"{unknown}\""));
+    }
+    if let Some(bad) = manifest.commands.iter().find(|c| !valid_name(&c.name, &[])) {
+        return Err(format!("invalid command name \"{}\"", bad.name));
     }
     if let Some(bad) = manifest.events.iter().find(|t| !valid_name(t, &['.'])) {
         return Err(format!("invalid event topic \"{bad}\""));
@@ -172,12 +200,14 @@ pub fn read_config(path: &Path) -> (Config, Option<String>) {
     }
 }
 
-pub fn set_enabled(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
+pub fn set_enabled(path: &Path, ids: &[&str], enabled: bool) -> Result<(), String> {
     let mut config: serde_json::Value = serde_json::from_str(&read_config_text(path)?).map_err(|e| format!("config: {e}"))?;
     let invalid = || "config: expected objects for the config, \"plugins\" and the plugin".to_string();
-    let plugins = config.as_object_mut().ok_or_else(invalid)?.entry("plugins").or_insert_with(|| serde_json::json!({}));
-    let plugin = plugins.as_object_mut().ok_or_else(invalid)?.entry(id).or_insert_with(|| serde_json::json!({}));
-    plugin.as_object_mut().ok_or_else(invalid)?.insert("enabled".into(), enabled.into());
+    let plugins = config.as_object_mut().ok_or_else(invalid)?.entry("plugins").or_insert_with(|| serde_json::json!({})).as_object_mut().ok_or_else(invalid)?;
+    for id in ids {
+        let plugin = plugins.entry(*id).or_insert_with(|| serde_json::json!({}));
+        plugin.as_object_mut().ok_or_else(invalid)?.insert("enabled".into(), enabled.into());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("config: {e}"))?;
     }
@@ -551,17 +581,17 @@ mod tests {
         let root = TempDir::new().unwrap();
         let path = root.path().join("config.json");
         std::fs::write(&path, r#"{"shortcuts":{"newTerminal":"Mod+T"},"plugins":{"voice":{"enabled":true}}}"#).unwrap();
-        set_enabled(&path, "claude-usage", true).unwrap();
-        set_enabled(&path, "voice", false).unwrap();
+        set_enabled(&path, &["claude-usage", "extra"], true).unwrap();
+        set_enabled(&path, &["voice"], false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.find("shortcuts") < text.find("plugins"));
         let config = read_config_strict(&path).unwrap();
-        assert!(config.plugins["claude-usage"].enabled && !config.plugins["voice"].enabled);
+        assert!(config.plugins["claude-usage"].enabled && config.plugins["extra"].enabled && !config.plugins["voice"].enabled);
         std::fs::write(&path, "{ broken").unwrap();
-        assert!(set_enabled(&path, "voice", true).is_err());
+        assert!(set_enabled(&path, &["voice"], true).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
         let fresh = root.path().join("new.json");
-        set_enabled(&fresh, "voice", true).unwrap();
+        set_enabled(&fresh, &["voice"], true).unwrap();
         assert!(read_config_strict(&fresh).unwrap().plugins["voice"].enabled);
     }
 
@@ -572,7 +602,7 @@ mod tests {
         let (link, real) = (root.path().join("config.json"), root.path().join("dotfiles.json"));
         std::fs::write(&real, "{}").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        set_enabled(&link, "voice", true).unwrap();
+        set_enabled(&link, &["voice"], true).unwrap();
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(read_config_strict(&real).unwrap().plugins["voice"].enabled);
     }
@@ -641,6 +671,7 @@ mod tests {
         assert!(!allowed(&m, r#"{"type":"insertText","text":"rm -rf"}"#));
         assert!(allowed(&m, r#"{"type":"other"}"#));
         assert!(!allowed(&m, r#"{"type":"notice","text":"x"}"#));
+        assert!(!allowed(&m, r#"{"type":"badge","terminal":1,"state":"done"}"#));
         let noticing = write_plugin(root.path(), "noticing", &manifest_json("noticing", "noticing", &["notice"]));
         assert!(allowed(&load_manifest(&noticing).unwrap(), r#"{"type":"notice","text":"x"}"#));
     }
@@ -695,6 +726,20 @@ mod tests {
             Message::Event(event) => Some(event),
             Message::Command(_) => None,
         }
+    }
+
+    #[test]
+    fn manifest_commands_subscribe_and_reserved_ids_are_rejected() {
+        let root = TempDir::new().unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&manifest_json("demo", "demo", &[])).unwrap();
+        json["commands"] = serde_json::json!([{ "name": "setup", "description": "Connect" }]);
+        json["events"] = serde_json::json!(["tool.stop"]);
+        let dir = write_plugin(root.path(), "demo", &json.to_string());
+        let m = load_manifest(&dir).unwrap();
+        assert_eq!((m.commands[0].name.as_str(), m.commands[0].description.as_str()), ("setup", "Connect"));
+        assert!(m.subscribes("demo.setup") && m.subscribes("tool.stop") && !m.subscribes("demo.other"));
+        let reserved = write_plugin(root.path(), "plugins", &manifest_json("plugins", "x", &[]));
+        assert!(load_manifest(&reserved).unwrap_err().contains("reserved"));
     }
 
     #[test]

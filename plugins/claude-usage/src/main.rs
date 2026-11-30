@@ -1,4 +1,3 @@
-mod setup;
 mod usage;
 
 use serde_json::{Value, json};
@@ -25,14 +24,17 @@ fn emit(message: Value) {
     let _ = out.flush();
 }
 
-fn notice(text: &str) {
-    emit(json!({ "type": "notice", "text": text }));
+fn status_line_missing(settings: &Value) -> bool {
+    !settings["statusLine"].is_null()
+        && !settings["statusLine"]["command"].as_str().is_some_and(|c| c.contains("KTERM_SEND") && c.split_whitespace().any(|w| w == "claude.statusline"))
 }
 
-fn claude_dir() -> std::path::PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(Into::into)
-        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".claude"))
+fn claude_settings() -> Option<Value> {
+    let dir = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".claude"));
+    let text = std::fs::read_to_string(dir.join("settings.json")).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 #[derive(Default)]
@@ -72,7 +74,6 @@ fn main() {
     });
     let mut limits = None;
     let mut ended: HashMap<Option<u64>, (String, Instant)> = HashMap::new();
-    let mut warned = false;
     let mut statuses = Statuses::default();
     for input in rx {
         let line = match input {
@@ -90,27 +91,8 @@ fn main() {
         match (message["type"].as_str(), message["topic"].as_str()) {
             (Some("startup"), _) => {
                 statuses.0.clear();
-                match setup::state(&claude_dir()) {
-                    setup::State::NotInstalled => {
-                        notice("Claude usage: Claude Code not found");
-                        break;
-                    }
-                    setup::State::NotConnected => {
-                        warned = true;
-                        statuses.send(None, json!({ "text": "⚠ Claude Code not connected · run \"$KTERM_SEND\" claude-usage.setup" }));
-                    }
-                    setup::State::Connected => {}
-                }
-            }
-            (Some("event"), Some(command @ ("claude-usage.setup" | "claude-usage.setup-replace"))) => {
-                match setup::setup(&claude_dir(), command.ends_with("replace")) {
-                    Ok(message) => {
-                        notice(&message);
-                        if std::mem::take(&mut warned) {
-                            statuses.send(None, json!({ "text": "" }));
-                        }
-                    }
-                    Err(e) => notice(&format!("Claude usage: {e}")),
+                if claude_settings().is_some_and(|s| status_line_missing(&s)) {
+                    emit(json!({ "type": "notice", "text": "Claude usage needs Claude's status line: run kterm claude setup-replace" }));
                 }
             }
             (Some("event"), Some("claude.statusline")) => {
@@ -120,9 +102,6 @@ fn main() {
                     .is_some_and(|(id, at)| Some(id.as_str()) == session && at.elapsed() < LATE_STATUSLINE);
                 if late {
                     continue;
-                }
-                if std::mem::take(&mut warned) {
-                    statuses.send(None, json!({ "text": "" }));
                 }
                 let items: Vec<_> = usage::context_item(&message["data"]).into_iter().collect();
                 statuses.send(terminal, json!({ "items": items }));
@@ -143,5 +122,18 @@ fn main() {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_line_must_forward_to_kterm() {
+        assert!(!status_line_missing(&json!({ "statusLine": { "command": "\"${KTERM_SEND:-true}\" claude.statusline" } })));
+        assert!(status_line_missing(&json!({ "statusLine": { "command": "claude-hud" } })));
+        assert!(!status_line_missing(&json!({})));
+        assert!(!status_line_missing(&json!({ "statusLine": null })));
     }
 }

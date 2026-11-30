@@ -1,0 +1,19 @@
+name: Claude Code plugin tests
+
+on:
+  push:
+    branches: [main]
+    paths: [plugins/claude/**, .github/workflows/plugin-claude.yml]
+  pull_request:
+    paths: [plugins/claude/**, .github/workflows/plugin-claude.yml]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/claude -> target
+      - run: cargo test --manifest-path plugins/claude/Cargo.toml

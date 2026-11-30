@@ -40,7 +40,9 @@ kterm plugins disable voice
 | Plugin | What it does |
 |---|---|
 | [voice](plugins/voice) | Local speech-to-text into the active terminal, mixed Chinese/English |
+| [claude](plugins/claude) | Connects Claude Code to kTerm (used by the Claude plugins below) |
 | [claude-usage](plugins/claude-usage) | Claude Code session context and 5-hour/weekly usage in the status bar |
+| [claude-attention](plugins/claude-attention) | Marks tabs whose Claude session waits for you (amber for permission requests) |
 
 To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 

@@ -1,0 +1,19 @@
+name: Claude attention plugin tests
+
+on:
+  push:
+    branches: [main]
+    paths: [plugins/claude-attention/**, .github/workflows/plugin-claude-attention.yml]
+  pull_request:
+    paths: [plugins/claude-attention/**, .github/workflows/plugin-claude-attention.yml]
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/claude-attention -> target
+      - run: cargo test --manifest-path plugins/claude-attention/Cargo.toml

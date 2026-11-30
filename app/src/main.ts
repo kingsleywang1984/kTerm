@@ -18,6 +18,7 @@ import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
 import { CollapsiblePanel } from "./resizer";
 import { Sidebar } from "./sidebar";
+import { Badges } from "./badges";
 import { PluginStatus, StatusBar, StatusItem } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
@@ -58,6 +59,7 @@ const NOTICE_MS = 10000;
 const pluginManifests = new Map<string, PluginManifest>();
 const pluginStatus = new Map<string, PluginStatus>();
 const terminalStatus = new Map<number, Map<string, PluginStatus>>();
+const badges = new Badges();
 let notices: string[] = [];
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -114,8 +116,15 @@ function render(): void {
   }
   if (!(document.activeElement instanceof HTMLInputElement)) focusTerminal();
   sidebar.setActive(ws?.id);
-  tabBar.render(ws);
+  renderBadges();
   renderStatus();
+}
+
+function renderBadges(): void {
+  const seen = document.hasFocus() ? visibleId : undefined;
+  if (seen !== undefined) badges.viewed(seen);
+  tabBar.render(store.active(), (tab) => (tab === seen ? undefined : badges.of(tab)));
+  for (const ws of store.all()) sidebar.setBadge(ws.id, badges.ofAny(ws.tabs.list().map((t) => t.id).filter((id) => id !== seen)));
 }
 
 function renderStatus(): void {
@@ -151,6 +160,10 @@ function onPluginMessage(id: string, line: string): void {
   if (message.type === "notice" && message.text) showNotices([String(message.text)], "");
   else if (message.type === "insertText") insertText(String(message.text ?? ""));
   else if (message.type === "status" && setPluginStatus(id, message.terminal, parseStatus(message))) renderStatus();
+  else if (message.type === "badge" && typeof message.terminal === "number" && terminals.has(message.terminal)) {
+    badges.set(id, message.terminal, message.state === "done" || message.state === "waiting" ? message.state : null);
+    renderBadges();
+  }
 }
 
 function parseStatus(message: { text?: unknown; items?: unknown }): PluginStatus | undefined {
@@ -186,6 +199,8 @@ function setPluginStatus(id: string, terminal: unknown, status: PluginStatus | u
 }
 
 function onPluginExit(id: string, code: number): void {
+  badges.forgetPlugin(id);
+  renderBadges();
   for (const statuses of terminalStatus.values()) statuses.delete(id);
   const last = pluginStatus.get(id);
   const name = pluginManifests.get(id)?.name ?? id;
@@ -195,6 +210,7 @@ function onPluginExit(id: string, code: number): void {
 
 async function loadConfig(): Promise<string[]> {
   const config = await startupConfig();
+  const previous = new Map([...pluginManifests].map(([id, p]) => [id, JSON.stringify(p)]));
   pluginManifests.clear();
   config.plugins.forEach((p) => pluginManifests.set(p.id, p));
   shortcuts = config.shortcuts;
@@ -203,7 +219,11 @@ async function loadConfig(): Promise<string[]> {
   for (const statuses of [pluginStatus, ...terminalStatus.values()]) {
     for (const id of [...statuses.keys()]) if (!pluginManifests.has(id)) statuses.delete(id);
   }
+  for (const [id, manifest] of previous) {
+    if (JSON.stringify(pluginManifests.get(id)) !== manifest) badges.forgetPlugin(id);
+  }
   renderStatus();
+  renderBadges();
   return [...config.errors, ...config.shortcuts.notices];
 }
 
@@ -250,6 +270,7 @@ function closeTerminal(id: number): void {
   terminal.dispose();
   terminals.delete(id);
   terminalStatus.delete(id);
+  badges.forgetTerminal(id);
   store.removeTerminal(id);
   if (!store.get(ws.id)) sidebar.remove(ws.id);
   if (store.all().length === 0) newWorkspace();
@@ -427,8 +448,14 @@ const pluginListeners = Promise.all([
   listen<{ id: string; line: string }>("plugin-message", (e) => onPluginMessage(e.payload.id, e.payload.line)),
   listen<{ id: string; code: number }>("plugin-exit", (e) => onPluginExit(e.payload.id, e.payload.code)),
 ]);
-window.addEventListener("blur", () => pluginFocus(false).catch(() => {}));
-window.addEventListener("focus", () => pluginFocus(true).catch(() => {}));
+window.addEventListener("blur", () => {
+  pluginFocus(false).catch(() => {});
+  renderBadges();
+});
+window.addEventListener("focus", () => {
+  pluginFocus(true).catch(() => {});
+  renderBadges();
+});
 listen<string[]>("config-changed", (e) => {
   loadConfig()
     .then(() => showNotices(e.payload))
