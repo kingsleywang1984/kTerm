@@ -5,7 +5,9 @@ kTerm keeps its core small (terminals, workspaces, diff review, worktrees). Opti
 | Plugin | What it does | Reference for |
 |---|---|---|
 | [`voice`](../plugins/voice) | Local speech-to-text into the active terminal | shortcuts, `insertText`, text status |
-| [`claude-usage`](../plugins/claude-usage) | Claude Code context and 5-hour/weekly usage in the status bar | events from terminals, per-terminal items, startup check and setup |
+| [`claude`](../plugins/claude) | Connects Claude Code to kTerm for the Claude plugins | agent bridge: startup check, setup, hook topics |
+| [`claude-usage`](../plugins/claude-usage) | Claude Code context and 5-hour/weekly usage in the status bar | events from terminals, per-terminal items, `requires` |
+| [`claude-attention`](../plugins/claude-attention) | Marks tabs whose Claude session waits for you | badges |
 
 ## Using plugins
 
@@ -28,7 +30,7 @@ Enabling a third-party plugin is your decision to trust it: it runs as your user
 
 - **Shortcuts**: a plugin's keys appear in the shortcut list (`⌘/` or `kterm shortcuts`). Rebind or disable them in the same config as `"shortcuts": { "<id>.<command>": "<key>" }` (see the README).
 - **Status bar**: plugins show their status on the right. Items for the current terminal come first, then items for every terminal; with several plugins each group is labelled.
-- **Setup prompts**: a plugin that needs one-time setup (for example connecting a coding agent) says so in the status bar with the command to run. Plugin commands are run from any kTerm terminal as `"$KTERM_SEND" <id>.<command>`, e.g. `"$KTERM_SEND" claude-usage.setup`.
+- **Setup prompts**: a plugin that needs one-time setup (for example connecting a coding agent) says so in the status bar with the command to run. Plugin commands are run from any kTerm terminal as `kterm <id> <command>`, e.g. `kterm claude setup`; `kterm <id>` lists a plugin's commands and `kterm help` lists all of them.
 - **Notices**: problems (invalid config, a plugin that cannot start, an agent that is not installed) appear briefly in the status bar.
 
 ## Installing plugins
@@ -65,12 +67,14 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
   "id": "claude-usage",
   "name": "Claude usage",
   "label": "Claude",
+  "description": "Claude Code session context and 5-hour/weekly usage in the status bar",
   "command": "kterm-claude-usage",
   "args": [],
   "shortcuts": [],
   "capabilities": ["status", "notice"],
   "startup": true,
-  "events": ["claude.statusline", "claude.sessionEnd", "claude-usage.setup", "claude-usage.setup-replace"]
+  "requires": ["claude"],
+  "events": ["claude.statusline", "claude.sessionEnd"]
 }
 ```
 
@@ -83,7 +87,9 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
 | `shortcuts` | `key` (see below) and the `command` name sent to the plugin when it is pressed. |
-| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`. |
+| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`. |
+| `commands` | Commands users run as `kterm <id> <name>`, optional: `[{ "name", "description" }]`. Each is delivered as an `event` on topic `<id>.<name>` (terminal `0`, data `{}`); no need to list them in `events`. Ids that clash with built-in commands are rejected. |
+| `requires` | Ids of plugins this one needs, optional. `kterm plugins enable` enables them too; `disable` refuses while they are needed; a missing requirement is reported in the status bar. |
 | `startup` | Start the plugin once at kTerm launch with a `startup` message, optional. Use it for checks. |
 | `events` | Topics the plugin subscribes to, optional (see [Events from terminals](#events-from-terminals)). Letters, digits, `.`, `-`, `_`. |
 
@@ -121,14 +127,16 @@ Plugin → kTerm (stdout):
 ```json
 {"type":"status","text":"🎙 listening"}
 {"type":"status","terminal":7,"items":[{"label":"ctx","percent":38,"level":"ok"}]}
-{"type":"notice","text":"Claude usage: Claude Code not found"}
+{"type":"notice","text":"Claude: Claude Code not found"}
 {"type":"insertText","text":"please review this PR"}
+{"type":"badge","terminal":7,"state":"waiting"}
 ```
 
 - `status` (needs `status`): replaces this plugin's status in the status bar. An empty `text` or `items` clears it.
   - Without `terminal` it is the plugin's global status, always shown. With `terminal` it is shown only while that terminal is active; each terminal keeps its own.
   - `text` is plain text. `items` is a list of `{"label", "percent", "level", "hint"}` drawn as small rings in kTerm's style: `level` is `ok` (teal), `info` (blue), `accent` (purple), `warn` (amber) or `critical` (rose) — use the first three to tell normal items apart; `percent` (0–100) and `hint` (e.g. a countdown) are optional.
 - `notice` (needs `notice`): a message shown briefly, for one-off problems or results.
+- `badge` (needs `badge`): a coloured dot on terminal `terminal`'s tab and its workspace: `done` (blue) or `waiting` (amber, more urgent); `null` clears it. Dots are not shown for the terminal the user is looking at; viewing a terminal clears its `done` dots, `waiting` stays until the plugin clears it. Each plugin has one badge per terminal; dots go when the terminal closes or the plugin exits.
 - `insertText` (needs `insertText`): typed into the active terminal as keyboard input. Control characters (including newlines and escape sequences) are removed, so a plugin can never press Enter. Consecutive inserts into the same terminal are separated by one space unless the user typed in between.
 
 Unknown message types and fields are ignored on both sides, so new ones can be added without breaking existing plugins. Messages for undeclared capabilities are dropped. Write diagnostics to stderr, not stdout.
@@ -143,7 +151,7 @@ echo '{"any":"json"}' | "$KTERM_SEND" claude.statusline
 
 kTerm delivers it as an `event` to every enabled plugin that lists the topic in `events`. With no input (an interactive prompt or empty stdin), `"$KTERM_SEND" <topic>` sends `{}`. `KTERM_SEND` prints nothing, exits immediately and does nothing outside kTerm.
 
-Topics are shared: one registration feeds every plugin that subscribes. Name tool data `<tool>.<event>` (`claude.statusline`, `codex.…`) and reuse existing names; name a plugin's own commands `<id>.<command>`.
+Topics are shared: one registration feeds every plugin that subscribes. Name tool data `<tool>.<event>` (`claude.statusline`, `codex.…`) and reuse existing names; declare a plugin's own user commands in `commands` (topic `<id>.<command>`), so users run them as `kterm <id> <command>` instead of `"$KTERM_SEND"`, which is meant for programs such as agent hooks.
 
 A program started inside tmux, screen or ssh keeps the environment of the terminal where that session began, so its events may reach the wrong terminal. Events are not available on Windows yet.
 
@@ -159,15 +167,20 @@ A program started inside tmux, screen or ssh keeps the environment of the termin
 
 ### Agent-integration plugins
 
-Plugins that connect a coding agent (Claude Code, Codex, …) to kTerm follow one pattern, so users get the same experience for every agent. Write one plugin per agent; [`claude-usage`](../plugins/claude-usage) is the reference.
+Connecting a coding agent (Claude Code, Codex, …) is split in two, so each agent event reaches kTerm exactly once however many plugins use it:
 
-1. **Data**: the agent's own hook, notify or status line commands call `"${KTERM_SEND:-true}" <agent>.<event>` (quoted: the path may contain spaces); the plugin subscribes to those topics. Prefer what the agent documents; never read credentials or call undocumented APIs.
+- **One bridge plugin per agent** (id = the agent, e.g. [`claude`](../plugins/claude)) owns the agent's configuration. It registers the agent's hooks / notify / status line once, each forwarding to a topic `<agent>.<event>` with `"${KTERM_SEND:-true}" <agent>.<event>` (quoted: the path may contain spaces). Register lifecycle events, and per-tool hooks only when a plugin needs them (Claude's bridge registers `PostToolUse` so an answered permission clears; frequent hooks that only signal "it happened" should drop their payload with `</dev/null`).
+- **Feature plugins** ([`claude-usage`](../plugins/claude-usage), [`claude-attention`](../plugins/claude-attention)) never change the agent's config (reading it for a hint is fine): they subscribe to the bridge's topics and `"requires": ["<agent>"]`. Adding a feature needs no new hooks if the topic exists; if it needs a new event, add it to the bridge.
+
+The bridge follows these rules, so users get the same experience for every agent:
+
+1. **Data**: prefer what the agent documents; never read credentials or call undocumented APIs.
 2. **Startup check** (`"startup": true`):
    - agent not installed → one `notice` ("<name>: <agent> not found"), then exit;
-   - installed but not wired to kTerm → global `status` `⚠ <agent> not connected · run "$KTERM_SEND" <id>.setup`, keep running;
-   - wired → keep running for events.
-3. **Setup** (`<id>.setup` event): change the agent's config only when the user runs it. Back the original file up once, write through symlinks, merge rather than overwrite, keep it idempotent, and report the result with `notice`. If it would replace something the user set up (e.g. another status line), stop, say what, and require `<id>.setup-replace`.
-4. **README**: what it shows, the setup command, and the exact entries it writes so users can add them by hand.
+   - installed but not wired to kTerm → global `status` `⚠ <agent> not connected · run: kterm <id> setup`, keep running;
+   - wired → keep running (exiting races with commands that arrive meanwhile; a lost setup command would be reported as sent).
+3. **Setup** (a `setup` command, run as `kterm <id> setup`): change the agent's config only when the user runs it. Back the original file up once, write through symlinks, add only missing entries, keep it idempotent, and report the result with `notice`. Never replace something the user set up (e.g. another status line) without a separate `setup-replace` command; add the rest anyway and say what was kept.
+4. **README**: the topics it provides, the setup command, and the exact entries it writes so users can add them by hand.
 
 ### Testing and contributing
 
