@@ -47,10 +47,10 @@ export type FileChange = {
   deletions: number;
   binary: boolean;
 };
-export type Patch = { text: string; truncated: boolean };
+export type Versions = { old: string | null; new: string | null; binary: boolean; truncated: boolean };
 export type GitTarget = { branch: string | null; worktree: string | null; isCurrent: boolean };
 
 export const diffSummary = (target: DiffTarget) => invoke<FileChange[]>("diff_summary", { target });
-export const diffPatch = (target: DiffTarget, path: string, oldPath: string | null) =>
-  invoke<Patch>("diff_patch", { target, path, oldPath });
+export const diffVersions = (target: DiffTarget, path: string, oldPath: string | null) =>
+  invoke<Versions>("diff_versions", { target, path, oldPath });
 export const gitTargets = (root: string) => invoke<GitTarget[]>("git_targets", { root });
