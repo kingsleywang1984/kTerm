@@ -1,0 +1,15 @@
+{
+  "id": "claude",
+  "name": "Claude Code",
+  "label": "Claude",
+  "description": "Connects Claude Code to kTerm once (status line and session hooks) for the Claude plugins",
+  "command": "kterm-claude",
+  "args": [],
+  "shortcuts": [],
+  "capabilities": ["status", "notice"],
+  "startup": true,
+  "commands": [
+    { "name": "setup", "description": "Connect Claude Code to kTerm (keeps your own status line)" },
+    { "name": "setup-replace", "description": "Connect and replace your status line (needed by Claude usage)" }
+  ]
+}
