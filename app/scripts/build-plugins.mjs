@@ -39,5 +39,5 @@ for (const id of existsSync(pluginsRoot) ? readdirSync(pluginsRoot) : []) {
   install(source, join(dist, id, command));
 }
 
-const send = executable("kterm-send");
-install(cargoBuild(join(app, "kterm-send"), send), join(app, "src-tauri/helpers-dist", send));
+const cli = cargoBuild(join(app, "kterm"), executable("kterm"));
+for (const name of ["kterm", "kterm-send"]) install(cli, join(app, "src-tauri/helpers-dist", executable(name)));

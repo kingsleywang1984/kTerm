@@ -4,7 +4,7 @@ export class ShortcutsPanel {
   private readonly el: HTMLElement;
   private readonly previousFocus = document.activeElement;
 
-  constructor(parent: HTMLElement, entries: ShortcutEntry[], configPath: string) {
+  constructor(parent: HTMLElement, entries: ShortcutEntry[], configPath: string, cliHint: boolean) {
     this.el = document.createElement("div");
     this.el.className = "shortcuts-panel";
     this.el.innerHTML = `<div class="shortcuts-box"><header>Shortcuts</header><ul></ul><footer></footer></div>`;
@@ -20,7 +20,7 @@ export class ShortcutsPanel {
         return li;
       }),
     );
-    this.el.querySelector("footer")!.textContent = configPath ? `Customize in ${configPath}` : "";
+    this.el.querySelector("footer")!.textContent = [configPath && `Customize in ${configPath}`, cliHint && "Plugins: kterm plugins"].filter(Boolean).join(" · ");
     parent.appendChild(this.el);
     list.focus();
   }

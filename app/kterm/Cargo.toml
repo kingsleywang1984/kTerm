@@ -1,5 +1,5 @@
 [package]
-name = "kterm-send"
+name = "kterm"
 version = "0.1.0"
 edition = "2024"
 
