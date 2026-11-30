@@ -23,3 +23,4 @@ Deferred minors:
 - Shortcuts (and the shortcut list) are empty until the frontend has loaded the resolved table from the backend; the list cannot be closed with the mouse.
 - A plugin manifest that maps two keys to the same command shares one override id.
 - `kterm` is not found when a shell rc resets PATH (`$KTERM_SEND` still works).
+- Diff view: `versions` re-derives the base and runs several git commands per file selection; `git diff --raw` in the summary could carry blob ids and filter/binary flags so selection only reads blobs. Branch targets use the work tree's `.gitattributes`.
