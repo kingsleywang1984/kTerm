@@ -24,7 +24,7 @@ import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
 import { TerminalTab } from "./terminal-tab";
 import { exitStatus, insertSpacing, stripControl } from "./plugins";
 import { ShortcutsPanel } from "./shortcuts-panel";
-import { alwaysConsumed, detectPlatform, eventCode, resolveBindings } from "./shortcuts";
+import { Shortcuts, eventCode } from "./shortcuts";
 import { Workspace, WorkspaceStore } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
@@ -50,10 +50,9 @@ const tabBar = new TabBar(document.getElementById("tabbar")!, {
 const statusBar = new StatusBar(document.getElementById("statusbar")!);
 let visibleId: number | undefined;
 let openToken = 0;
-const platform = detectPlatform();
-let shortcuts = resolveBindings(platform, [], {});
-const consumed = alwaysConsumed(platform);
+let shortcuts: Shortcuts = { bindings: {}, entries: [], notices: [], consumed: [] };
 let configPath = "";
+let cliHint = false;
 let shortcutsPanel: ShortcutsPanel | undefined;
 const NOTICE_MS = 10000;
 const pluginManifests = new Map<string, PluginManifest>();
@@ -147,6 +146,7 @@ function insertText(text: string): void {
 }
 
 function onPluginMessage(id: string, line: string): void {
+  if (!pluginManifests.has(id)) return;
   const message = JSON.parse(line);
   if (message.type === "notice" && message.text) showNotices([String(message.text)], "");
   else if (message.type === "insertText") insertText(String(message.text ?? ""));
@@ -193,12 +193,18 @@ function onPluginExit(id: string, code: number): void {
   renderStatus();
 }
 
-async function loadConfig(): Promise<void> {
+async function loadConfig(): Promise<string[]> {
   const config = await startupConfig();
+  pluginManifests.clear();
   config.plugins.forEach((p) => pluginManifests.set(p.id, p));
-  shortcuts = resolveBindings(platform, config.plugins, config.shortcuts);
+  shortcuts = config.shortcuts;
   configPath = config.configPath;
-  showNotices([...config.errors, ...shortcuts.notices]);
+  cliHint = config.cli;
+  for (const statuses of [pluginStatus, ...terminalStatus.values()]) {
+    for (const id of [...statuses.keys()]) if (!pluginManifests.has(id)) statuses.delete(id);
+  }
+  renderStatus();
+  return [...config.errors, ...config.shortcuts.notices];
 }
 
 function focusTerminal(): void {
@@ -209,7 +215,7 @@ function toggleShortcuts(): void {
   if (shortcutsPanel) closeShortcuts();
   else {
     openToken++;
-    shortcutsPanel = new ShortcutsPanel(document.body, shortcuts.entries, configPath);
+    shortcutsPanel = new ShortcutsPanel(document.body, shortcuts.entries, configPath, cliHint);
   }
 }
 
@@ -347,7 +353,7 @@ function onKeyDown(e: KeyboardEvent): void {
     return;
   }
   const code = eventCode(e);
-  const binding = shortcuts.bindings.get(code);
+  const binding = shortcuts.bindings[code];
   if (shortcutsPanel && binding && !(binding.kind === "core" && binding.id === "showShortcuts")) closeShortcuts();
   let handled = false;
   if (binding?.kind === "core") {
@@ -356,7 +362,7 @@ function onKeyDown(e: KeyboardEvent): void {
     if (!e.repeat) pluginCommand(binding.id, binding.command).catch((err) => showNotices([String(err)]));
     handled = true;
   }
-  handled ||= consumed.has(code);
+  handled ||= shortcuts.consumed.includes(code);
   if (handled) {
     e.preventDefault();
     e.stopPropagation();
@@ -423,7 +429,15 @@ const pluginListeners = Promise.all([
 ]);
 window.addEventListener("blur", () => pluginFocus(false).catch(() => {}));
 window.addEventListener("focus", () => pluginFocus(true).catch(() => {}));
+listen<string[]>("config-changed", (e) => {
+  loadConfig()
+    .then(() => showNotices(e.payload))
+    .then(startPlugins)
+    .then(showNotices)
+    .catch((err) => showNotices([String(err)]));
+});
 loadConfig()
+  .then(showNotices)
   .catch((e) => showNotices([String(e)]))
   .then(() => pluginListeners)
   .then(startPlugins)

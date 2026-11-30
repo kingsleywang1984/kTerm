@@ -1,6 +1,8 @@
 use portable_pty::MasterPty;
 use std::path::{Path, PathBuf};
 
+pub const IS_MAC: bool = cfg!(target_os = "macos");
+
 #[cfg(target_os = "macos")]
 const DEFAULT_SHELL: &str = "/bin/zsh";
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -77,8 +79,8 @@ pub fn foreground_pid(_master: &dyn MasterPty) -> Option<i32> {
 }
 
 #[cfg(unix)]
-pub fn listen_events(path: &Path, on_message: impl Fn(Vec<u8>) + Send + 'static) -> bool {
-    use std::io::Read;
+pub fn listen_events(path: &Path, on_message: impl Fn(Vec<u8>) -> Option<Vec<u8>> + Send + 'static) -> bool {
+    use std::io::{Read, Write};
     const MAX_EVENT_BYTES: u64 = (1 << 20) + 4096;
     use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::remove_file(path);
@@ -91,9 +93,12 @@ pub fn listen_events(path: &Path, on_message: impl Fn(Vec<u8>) + Send + 'static)
                 continue;
             };
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
             let mut bytes = Vec::new();
-            if stream.take(MAX_EVENT_BYTES).read_to_end(&mut bytes).is_ok() {
-                on_message(bytes);
+            if (&stream).take(MAX_EVENT_BYTES).read_to_end(&mut bytes).is_ok()
+                && let Some(reply) = on_message(bytes)
+            {
+                let _ = (&stream).write_all(&reply);
             }
         }
     });
@@ -101,7 +106,7 @@ pub fn listen_events(path: &Path, on_message: impl Fn(Vec<u8>) + Send + 'static)
 }
 
 #[cfg(not(unix))]
-pub fn listen_events(_path: &Path, _on_message: impl Fn(Vec<u8>) + Send + 'static) -> bool {
+pub fn listen_events(_path: &Path, _on_message: impl Fn(Vec<u8>) -> Option<Vec<u8>> + Send + 'static) -> bool {
     false
 }
 
@@ -145,15 +150,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn event_socket_round_trip() {
-        use std::io::Write;
+        use std::io::{Read, Write};
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("k.sock");
         let (tx, rx) = std::sync::mpsc::channel();
-        assert!(listen_events(&path, move |bytes| tx.send(bytes).unwrap()));
+        assert!(listen_events(&path, move |bytes| {
+            tx.send(bytes).unwrap();
+            Some(b"0\nok".to_vec())
+        }));
         let mut stream = std::os::unix::net::UnixStream::connect(&path).unwrap();
-        stream.write_all(b"t\t1\n{}").unwrap();
-        drop(stream);
-        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), b"t\t1\n{}");
+        stream.write_all(b"command\tplugins").unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "0\nok");
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), b"command\tplugins");
     }
 
     #[cfg(target_os = "macos")]

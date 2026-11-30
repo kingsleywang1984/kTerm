@@ -7,10 +7,10 @@ Local speech-to-text for kTerm. Mixed Chinese/English speech is recognised with 
 - The model (~550 MB) is downloaded on first use to `$KTERM_DATA_DIR/models/` (on macOS `~/Library/Application Support/kterm/models/`).
 - Speech never leaves the machine.
 
-Enable it in `~/.config/kterm/config.json`, then restart kTerm:
+Enable it in any kTerm terminal:
 
-```json
-{ "plugins": { "voice": { "enabled": true } } }
+```sh
+kterm plugins enable voice
 ```
 
 Development: `cargo test` runs the unit tests. `cargo run --release --example eval -- <model> <sentences.txt> <wav-dir>` transcribes `01.wav`, `02.wav`, … (16 kHz mono) and prints them next to the expected sentences.

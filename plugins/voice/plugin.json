@@ -1,6 +1,7 @@
 {
   "id": "voice",
   "name": "Voice input",
+  "description": "Local speech-to-text into the active terminal, mixed Chinese/English",
   "command": "kterm-voice",
   "args": [],
   "shortcuts": [{ "key": "Mod+Shift+M", "command": "toggle" }],

@@ -11,10 +11,10 @@ The numbers come from Claude Code itself: its status line command receives them 
 
 ## Enable
 
-1. Enable the plugin in `~/.config/kterm/config.json` and restart kTerm:
+1. Enable the plugin in any kTerm terminal:
 
-   ```json
-   { "plugins": { "claude-usage": { "enabled": true } } }
+   ```sh
+   kterm plugins enable claude-usage
    ```
 
 2. At launch the plugin checks your Claude Code setup:

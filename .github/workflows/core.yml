@@ -40,4 +40,4 @@ jobs:
       - name: Core
         run: |
           cargo test --manifest-path app/src-tauri/Cargo.toml
-          cargo test --manifest-path app/kterm-send/Cargo.toml
+          cargo test --manifest-path app/kterm/Cargo.toml
