@@ -11,7 +11,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 
 ## Platform support
 
-kTerm is developed and supported on macOS. The code keeps platform-specific parts in one place (`app/src-tauri/src/platform.rs`, the shortcut table in `app/src/shortcuts.ts`), and CI builds it on macOS, Linux and Windows, but only macOS is supported for now.
+kTerm is developed and supported on macOS. The code keeps platform-specific parts in one place (`app/src-tauri/src/platform.rs`, the shortcut table in `app/src-tauri/src/shortcuts.rs`), and CI builds it on macOS, Linux and Windows, but only macOS is supported for now.
 
 ## Build from source
 
@@ -23,15 +23,19 @@ pnpm install
 pnpm install:app   # builds kTerm.app and installs it to /Applications
 ```
 
-For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-tauri`, `app/kterm-send` and each `plugins/<id>`.
+For development: `pnpm tauri dev`. Tests: `pnpm test`, `cargo test` in `app/src-tauri`, `app/kterm` and each `plugins/<id>`.
 
 ## Plugins
 
-Optional features are plugins, disabled until you enable them in `~/.config/kterm/config.json` and restart kTerm:
+Optional features are plugins, disabled until you enable them. In any kTerm terminal:
 
-```json
-{ "plugins": { "voice": { "enabled": true } } }
+```sh
+kterm plugins                    # list plugins and whether they are enabled
+kterm plugins enable voice       # takes effect immediately
+kterm plugins disable voice
 ```
+
+`kterm help` lists every command. For Tab completion, add `command -v kterm >/dev/null && eval "$(kterm completions zsh)"` to `~/.zshrc` (`bash` likewise; fish: `command -q kterm; and kterm completions fish | source`). The check keeps other terminals, where `kterm` does not exist, quiet.
 
 | Plugin | What it does |
 |---|---|
@@ -42,7 +46,7 @@ To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugin
 
 ## Shortcuts
 
-Press `⌘/` in kTerm to see every shortcut, including plugin shortcuts and your changes. The table below lists the macOS defaults; other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …), see `app/src/shortcuts.ts`.
+Press `⌘/` in kTerm (or run `kterm shortcuts`) to see every shortcut, including plugin shortcuts and your changes. The table below lists the macOS defaults; other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …), see `app/src-tauri/src/shortcuts.rs`.
 
 | Shortcut | Action |
 |---|---|
@@ -64,7 +68,7 @@ Double-click a workspace or tab name to rename it.
 
 ### Changing shortcuts
 
-Add a `shortcuts` object to `~/.config/kterm/config.json` and restart kTerm. Use the action names shown in the `⌘/` list (`<plugin>.<command>` for plugin shortcuts); an empty string disables a shortcut:
+Add a `shortcuts` object to `~/.config/kterm/config.json` and run `kterm reload` (or restart kTerm). `kterm shortcuts` prints the current list. Use the action names shown in the `⌘/` list (`<plugin>.<command>` for plugin shortcuts); an empty string disables a shortcut:
 
 ```json
 {

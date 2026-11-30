@@ -1,6 +1,7 @@
 {
   "id": "claude-usage",
   "name": "Claude usage",
+  "description": "Claude Code session context and 5-hour/weekly usage in the status bar",
   "label": "Claude",
   "command": "kterm-claude-usage",
   "args": [],

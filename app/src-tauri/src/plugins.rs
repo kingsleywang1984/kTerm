@@ -4,6 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, SyncSender};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,14 +13,14 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 const MAX_PENDING_MESSAGES: usize = 64;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Shortcut {
     pub key: String,
     pub command: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
     pub id: String,
@@ -37,6 +38,22 @@ pub struct Manifest {
     pub startup: bool,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+pub struct Found {
+    pub id: String,
+    pub dir: PathBuf,
+    pub bundled: bool,
+    pub manifest: Result<Manifest, String>,
+    pub enabled: bool,
+}
+
+impl Found {
+    pub fn active(&self) -> Option<&Manifest> {
+        self.manifest.as_ref().ok().filter(|_| self.enabled)
+    }
 }
 
 pub struct Event {
@@ -45,10 +62,10 @@ pub struct Event {
     pub data: Box<serde_json::value::RawValue>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Debug, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
-    plugins: HashMap<String, PluginConfig>,
+    pub plugins: HashMap<String, PluginConfig>,
     #[serde(default, deserialize_with = "shortcut_values")]
     pub shortcuts: BTreeMap<String, String>,
 }
@@ -65,8 +82,8 @@ fn shortcut_values<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMa
         .collect())
 }
 
-#[derive(Deserialize, Default)]
-struct PluginConfig {
+#[derive(Debug, Deserialize, Default)]
+pub struct PluginConfig {
     #[serde(default)]
     enabled: bool,
 }
@@ -95,12 +112,25 @@ fn valid_id(id: &str) -> bool {
     valid_name(id, &[])
 }
 
-pub fn parse_event(bytes: &[u8]) -> Option<Event> {
-    let newline = bytes.iter().position(|&b| b == b'\n')?;
-    let header = std::str::from_utf8(&bytes[..newline]).ok()?;
-    let (topic, terminal) = header.split_once('\t')?;
-    let data = serde_json::from_slice(&bytes[newline + 1..]).ok()?;
-    Some(Event { topic: topic.to_string(), terminal: terminal.parse().ok()?, data })
+pub enum Message {
+    Event(Event),
+    Command(Vec<String>),
+}
+
+pub fn parse_message(bytes: &[u8]) -> Option<Message> {
+    let (head, body) = match bytes.iter().position(|&b| b == b'\n') {
+        Some(newline) => (&bytes[..newline], &bytes[newline + 1..]),
+        None => (bytes, &[][..]),
+    };
+    match std::str::from_utf8(head).ok()?.split_once('\t')? {
+        ("event", rest) => {
+            let (topic, terminal) = rest.split_once('\t')?;
+            let data = serde_json::from_slice(body).ok()?;
+            Some(Message::Event(Event { topic: topic.to_string(), terminal: terminal.parse().ok()?, data }))
+        }
+        ("command", rest) => Some(Message::Command(rest.split('\t').filter(|a| !a.is_empty()).map(String::from).collect())),
+        _ => None,
+    }
 }
 
 pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
@@ -124,32 +154,76 @@ pub fn load_manifest(dir: &Path) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-pub fn read_config(path: &Path) -> (Config, Option<String>) {
-    let Ok(text) = std::fs::read_to_string(path) else { return (Config::default(), None) };
-    match serde_json::from_str(&text) {
-        Ok(config) => (config, None),
-        Err(e) => (Config::default(), Some(format!("config: {e}"))),
+fn read_config_text(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("{}".into()),
+        result => result.map_err(|e| format!("config: {e}")),
     }
 }
 
-pub fn discover(search: &[PathBuf], config: &Config) -> (Vec<(Manifest, PathBuf)>, Vec<String>) {
-    let mut errors = Vec::new();
-    let mut ids: Vec<&String> = config.plugins.iter().filter(|(_, p)| p.enabled).map(|(id, _)| id).collect();
+pub fn read_config_strict(path: &Path) -> Result<Config, String> {
+    serde_json::from_str(&read_config_text(path)?).map_err(|e| format!("config: {e}"))
+}
+
+pub fn read_config(path: &Path) -> (Config, Option<String>) {
+    match read_config_strict(path) {
+        Ok(config) => (config, None),
+        Err(e) => (Config::default(), Some(e)),
+    }
+}
+
+pub fn set_enabled(path: &Path, id: &str, enabled: bool) -> Result<(), String> {
+    let mut config: serde_json::Value = serde_json::from_str(&read_config_text(path)?).map_err(|e| format!("config: {e}"))?;
+    let invalid = || "config: expected objects for the config, \"plugins\" and the plugin".to_string();
+    let plugins = config.as_object_mut().ok_or_else(invalid)?.entry("plugins").or_insert_with(|| serde_json::json!({}));
+    let plugin = plugins.as_object_mut().ok_or_else(invalid)?.entry(id).or_insert_with(|| serde_json::json!({}));
+    plugin.as_object_mut().ok_or_else(invalid)?.insert("enabled".into(), enabled.into());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("config: {e}"))?;
+    }
+    let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let temp = target.with_extension("json.kterm-tmp");
+    std::fs::write(&temp, text + "\n").map_err(|e| format!("config: {e}"))?;
+    if let Ok(metadata) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(&temp, metadata.permissions());
+    }
+    std::fs::rename(&temp, &target).map_err(|e| format!("config: {e}"))
+}
+
+pub fn discover(search: &[(PathBuf, bool)], config: &Config) -> (Vec<Found>, Vec<String>) {
+    let mut ids: Vec<String> = search
+        .iter()
+        .filter_map(|(root, _)| std::fs::read_dir(root).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().join("plugin.json").exists())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    ids.extend(config.plugins.iter().filter(|(_, p)| p.enabled).map(|(id, _)| id.clone()));
     ids.sort();
+    ids.dedup();
     let mut found = Vec::new();
+    let mut errors = Vec::new();
     for id in ids {
-        if !valid_id(id) {
-            errors.push(format!("{id}: invalid plugin id"));
+        let enabled = config.plugins.get(&id).is_some_and(|p| p.enabled);
+        if !valid_id(&id) {
+            if enabled {
+                errors.push(format!("{id}: invalid plugin id"));
+            } else if let Some((root, bundled)) = search.iter().find(|(root, _)| root.join(&id).join("plugin.json").exists()) {
+                found.push(Found { dir: root.join(&id), id, bundled: *bundled, manifest: Err("invalid plugin id".into()), enabled });
+            }
             continue;
         }
-        let Some(dir) = search.iter().map(|root| root.join(id)).find(|d| d.join("plugin.json").exists()) else {
+        let Some((dir, bundled)) = search.iter().map(|(root, b)| (root.join(&id), *b)).find(|(d, _)| d.join("plugin.json").exists()) else {
             errors.push(format!("{id}: plugin not found"));
             continue;
         };
-        match load_manifest(&dir) {
-            Ok(manifest) => found.push((manifest, dir)),
-            Err(e) => errors.push(format!("{id}: {e}")),
+        let manifest = load_manifest(&dir);
+        if let (true, Err(e)) = (enabled, &manifest) {
+            errors.push(format!("{id}: {e}"));
         }
+        found.push(Found { id, dir, bundled, manifest, enabled });
     }
     (found, errors)
 }
@@ -165,10 +239,22 @@ pub fn allowed(manifest: &Manifest, line: &str) -> bool {
 struct Running {
     child: Arc<Mutex<Child>>,
     input: SyncSender<String>,
+    stopped: Arc<AtomicBool>,
 }
 
 fn exit_code(child: &Mutex<Child>) -> Option<i32> {
     child.lock().unwrap().try_wait().ok().flatten().map(|s| s.code().unwrap_or(-1))
+}
+
+fn terminate(Running { child, input, stopped }: Running, deadline: Instant) {
+    stopped.store(true, Ordering::SeqCst);
+    drop(input);
+    while Instant::now() < deadline && exit_code(&child).is_none() {
+        std::thread::sleep(EXIT_POLL);
+    }
+    let mut child = child.lock().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn write_loop(mut stdin: ChildStdin, messages: mpsc::Receiver<String>) {
@@ -198,7 +284,7 @@ impl PluginHost {
         on_line: impl Fn(String) + Send + 'static,
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
-        self.start_and_send(manifest, dir, &ToPlugin::Command { name: command }, on_line, on_exit)
+        self.start_and_send(manifest, dir, &ToPlugin::Command { name: command }, true, on_line, on_exit)
     }
 
     pub fn start(
@@ -208,7 +294,7 @@ impl PluginHost {
         on_line: impl Fn(String) + Send + 'static,
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
-        self.start_and_send(manifest, dir, &ToPlugin::Startup, on_line, on_exit)
+        self.start_and_send(manifest, dir, &ToPlugin::Startup, false, on_line, on_exit)
     }
 
     pub fn deliver(
@@ -220,7 +306,7 @@ impl PluginHost {
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
         let message = ToPlugin::Event { topic: &event.topic, terminal: event.terminal, data: &event.data };
-        self.start_and_send(manifest, dir, &message, on_line, on_exit)
+        self.start_and_send(manifest, dir, &message, true, on_line, on_exit)
     }
 
     fn start_and_send(
@@ -228,6 +314,7 @@ impl PluginHost {
         manifest: &Manifest,
         dir: &Path,
         message: &ToPlugin,
+        to_running: bool,
         on_line: impl Fn(String) + Send + 'static,
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<(), String> {
@@ -235,11 +322,12 @@ impl PluginHost {
         if running.get(&manifest.id).is_some_and(|p| exit_code(&p.child).is_some()) {
             running.remove(&manifest.id);
         }
-        if !running.contains_key(&manifest.id) {
+        let spawned = !running.contains_key(&manifest.id);
+        if spawned {
             running.insert(manifest.id.clone(), self.spawn(manifest, dir, on_line, on_exit)?);
         }
         let message = serde_json::to_string(message).map_err(|e| e.to_string())?;
-        if let Some(plugin) = running.get(&manifest.id) {
+        if let (true, Some(plugin)) = (spawned || to_running, running.get(&manifest.id)) {
             let _ = plugin.input.try_send(message);
         }
         Ok(())
@@ -269,12 +357,15 @@ impl PluginHost {
         let (input, messages) = mpsc::sync_channel(MAX_PENDING_MESSAGES);
         std::thread::spawn(move || write_loop(stdin, messages));
         let child = Arc::new(Mutex::new(child));
-        let (id, watched, running) = (manifest.id.clone(), child.clone(), self.running.clone());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (id, watched, running, stopping) = (manifest.id.clone(), child.clone(), self.running.clone(), stopped.clone());
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
             while reader.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-                on_line(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string());
+                if !stopping.load(Ordering::SeqCst) {
+                    on_line(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string());
+                }
                 buf.clear();
             }
             let code = loop {
@@ -289,11 +380,11 @@ impl PluginHost {
                 map.remove(&id);
             }
             drop(map);
-            if !replaced {
+            if !replaced && !stopping.load(Ordering::SeqCst) {
                 on_exit(code);
             }
         });
-        Ok(Running { child, input })
+        Ok(Running { child, input, stopped })
     }
 
     pub fn focus(&self, focused: bool) {
@@ -311,17 +402,22 @@ impl PluginHost {
         }
     }
 
+    pub fn running_ids(&self) -> Vec<String> {
+        let running = self.running.lock().unwrap();
+        running.iter().filter(|(_, p)| exit_code(&p.child).is_none()).map(|(id, _)| id.clone()).collect()
+    }
+
+    pub fn stop(&self, id: &str) {
+        let Some(plugin) = self.running.lock().unwrap().remove(id) else { return };
+        plugin.stopped.store(true, Ordering::SeqCst);
+        std::thread::spawn(move || terminate(plugin, Instant::now() + SHUTDOWN_GRACE));
+    }
+
     pub fn shutdown(&self) {
         let plugins: Vec<Running> = self.running.lock().unwrap().drain().map(|(_, p)| p).collect();
         let deadline = Instant::now() + SHUTDOWN_GRACE;
-        for Running { child, input } in plugins {
-            drop(input);
-            while Instant::now() < deadline && exit_code(&child).is_none() {
-                std::thread::sleep(EXIT_POLL);
-            }
-            let mut child = child.lock().unwrap();
-            let _ = child.kill();
-            let _ = child.wait();
+        for plugin in plugins {
+            terminate(plugin, deadline);
         }
     }
 }
@@ -419,34 +515,85 @@ mod tests {
     }
 
     #[test]
-    fn discover_uses_config_and_user_override() {
+    fn discover_lists_disabled_and_personal_shadows_bundled() {
         let root = TempDir::new().unwrap();
         let (bundled, user) = (root.path().join("bundled"), root.path().join("user"));
         write_plugin(&bundled, "voice", &manifest_json("voice", "bundled-voice", &[]));
         write_plugin(&bundled, "demo", &manifest_json("demo", "demo", &[]));
         let user_voice = write_plugin(&user, "voice", &manifest_json("voice", "user-voice", &[]));
         let config = root.path().join("config.json");
-        std::fs::write(&config, r#"{"plugins":{"voice":{"enabled":true},"demo":{"enabled":false}}}"#).unwrap();
-        let (config, error) = read_config(&config);
-        assert!(error.is_none());
-        let (found, errors) = discover(&[user, bundled], &config);
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0.command, "user-voice");
-        assert_eq!(found[0].1, user_voice);
+        std::fs::write(&config, r#"{"plugins":{"voice":{"enabled":true},"gone":{"enabled":true}}}"#).unwrap();
+        let (found, errors) = discover(&[(user, false), (bundled, true)], &read_config_strict(&config).unwrap());
+        assert_eq!(errors, ["gone: plugin not found"]);
+        let summary: Vec<_> = found.iter().map(|f| (f.id.as_str(), f.enabled, f.bundled)).collect();
+        assert_eq!(summary, [("demo", false, true), ("voice", true, false)]);
+        assert_eq!(found[1].dir, user_voice);
+        assert_eq!(found[1].manifest.as_ref().unwrap().command, "user-voice");
     }
 
     #[test]
-    fn discover_reports_broken_manifest() {
+    fn disabled_invalid_manifest_is_not_reported() {
         let root = TempDir::new().unwrap();
-        let (bundled, user) = (root.path().join("bundled"), root.path().join("user"));
+        let bundled = root.path().join("bundled");
         write_plugin(&bundled, "broken", "{ not json");
-        let config = root.path().join("config.json");
-        std::fs::write(&config, r#"{"plugins":{"broken":{"enabled":true}}}"#).unwrap();
-        let (found, errors) = discover(&[user, bundled], &read_config(&config).0);
-        assert!(found.is_empty());
+        write_plugin(&bundled, "other", "{ not json");
+        write_plugin(&bundled, "bad name", &manifest_json("bad name", "x", &[]));
+        let config: Config = serde_json::from_str(r#"{"plugins":{"broken":{"enabled":true}}}"#).unwrap();
+        let (found, errors) = discover(&[(bundled, true)], &config);
+        assert_eq!(found.len(), 3);
+        assert!(found.iter().all(|f| f.manifest.is_err()));
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("broken"), "{errors:?}");
+        assert!(errors[0].starts_with("broken:"), "{errors:?}");
+    }
+
+    #[test]
+    fn set_enabled_keeps_other_keys_and_refuses_invalid_json() {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("config.json");
+        std::fs::write(&path, r#"{"shortcuts":{"newTerminal":"Mod+T"},"plugins":{"voice":{"enabled":true}}}"#).unwrap();
+        set_enabled(&path, "claude-usage", true).unwrap();
+        set_enabled(&path, "voice", false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.find("shortcuts") < text.find("plugins"));
+        let config = read_config_strict(&path).unwrap();
+        assert!(config.plugins["claude-usage"].enabled && !config.plugins["voice"].enabled);
+        std::fs::write(&path, "{ broken").unwrap();
+        assert!(set_enabled(&path, "voice", true).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ broken");
+        let fresh = root.path().join("new.json");
+        set_enabled(&fresh, "voice", true).unwrap();
+        assert!(read_config_strict(&fresh).unwrap().plugins["voice"].enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_enabled_writes_through_a_symlinked_config() {
+        let root = TempDir::new().unwrap();
+        let (link, real) = (root.path().join("config.json"), root.path().join("dotfiles.json"));
+        std::fs::write(&real, "{}").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_enabled(&link, "voice", true).unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert!(read_config_strict(&real).unwrap().plugins["voice"].enabled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_kills_running_plugin() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "echo $$; exec sleep 30", &[]);
+        let host = PluginHost::default();
+        let (pid, code) = (Arc::new(Mutex::new(String::new())), Arc::new(AtomicI32::new(i32::MIN)));
+        let (p, c) = (pid.clone(), code.clone());
+        host.run(&m, &dir, "toggle", move |l| *p.lock().unwrap() = l, move |exit| c.store(exit, Ordering::SeqCst)).unwrap();
+        assert!(wait_until(|| !pid.lock().unwrap().is_empty()));
+        assert_eq!(host.running_ids(), std::slice::from_ref(&m.id));
+        host.stop(&m.id);
+        let alive = || std::process::Command::new("kill").args(["-0", &pid.lock().unwrap()]).status().unwrap().success();
+        assert!(wait_until(|| !alive()));
+        assert!(host.running_ids().is_empty());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(code.load(Ordering::SeqCst), i32::MIN);
     }
 
     #[test]
@@ -508,6 +655,10 @@ mod tests {
         let sink = lines.clone();
         host.start(&m, &dir, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
         assert!(wait_until(|| lines.lock().unwrap().first().map(String::as_str) == Some(r#"{"type":"startup"}"#)));
+        host.start(&m, &dir, |_| {}, |_| {}).unwrap();
+        host.focus(true);
+        assert!(wait_until(|| lines.lock().unwrap().len() == 2));
+        assert_eq!(lines.lock().unwrap()[1], r#"{"type":"focus","focused":true}"#);
         host.shutdown();
     }
 
@@ -539,14 +690,22 @@ mod tests {
         assert!(load_manifest(&dir).unwrap_err().contains("invalid event topic"));
     }
 
+    fn event(bytes: &[u8]) -> Option<Event> {
+        match parse_message(bytes)? {
+            Message::Event(event) => Some(event),
+            Message::Command(_) => None,
+        }
+    }
+
     #[test]
-    fn parse_event_reads_header_and_json() {
-        let event = parse_event(b"tool.statusline\t7\n{\"a\":1}").unwrap();
-        assert_eq!((event.topic.as_str(), event.terminal), ("tool.statusline", 7));
-        assert_eq!(event.data.get(), r#"{"a":1}"#);
-        assert!(parse_event(b"tool.statusline\n{}").is_none());
-        assert!(parse_event(b"tool.statusline\tx\n{}").is_none());
-        assert!(parse_event(b"tool.statusline\t7\nnot json").is_none());
+    fn parse_message_reads_events_and_commands() {
+        let parsed = event(b"event\ttool.statusline\t7\n{\"a\":1}").unwrap();
+        assert_eq!((parsed.topic.as_str(), parsed.terminal), ("tool.statusline", 7));
+        assert_eq!(parsed.data.get(), r#"{"a":1}"#);
+        for bad in [&b"tool.statusline\t7\n{}"[..], b"event\ttool.statusline\tx\n{}", b"event\ttool.statusline\t7\nnot json", b"commandx\tplugins"] {
+            assert!(parse_message(bad).is_none());
+        }
+        assert!(matches!(parse_message(b"command\tplugins\tenable\tvoice"), Some(Message::Command(args)) if args == ["plugins", "enable", "voice"]));
     }
 
     #[cfg(unix)]
@@ -556,7 +715,7 @@ mod tests {
         let (m, dir) = script_plugin(root.path(), "while read l; do echo \"$l\"; done", &[]);
         let host = PluginHost::default();
         let lines = Arc::new(Mutex::new(Vec::new()));
-        let event = parse_event(b"tool.statusline\t7\n{\"a\":1}").unwrap();
+        let event = event(b"event\ttool.statusline\t7\n{\"a\":1}").unwrap();
         let sink = lines.clone();
         host.deliver(&m, &dir, &event, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
         assert!(wait_until(|| !lines.lock().unwrap().is_empty()));

@@ -1,3 +1,4 @@
+import type { Shortcuts } from "./shortcuts";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type TabLocation = { cwd: string; repoRoot: string | null; branch: string | null };
@@ -19,14 +20,14 @@ export type PluginManifest = {
   id: string;
   name: string;
   label?: string;
-  shortcuts: { key: string; command: string }[];
 };
 
 export type StartupConfig = {
   plugins: PluginManifest[];
   errors: string[];
-  shortcuts: Record<string, string>;
+  shortcuts: Shortcuts;
   configPath: string;
+  cli: boolean;
 };
 
 export const startupConfig = () => invoke<StartupConfig>("startup_config");

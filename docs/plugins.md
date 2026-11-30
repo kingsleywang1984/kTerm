@@ -9,15 +9,24 @@ kTerm keeps its core small (terminals, workspaces, diff review, worktrees). Opti
 
 ## Using plugins
 
-Plugins are disabled until you enable them in `~/.config/kterm/config.json`, then restart kTerm:
+Plugins are disabled until you enable them. Every kTerm terminal has the `kterm` command:
 
-```json
-{ "plugins": { "voice": { "enabled": true }, "claude-usage": { "enabled": true } } }
+```sh
+kterm plugins                         # bundled and personal plugins, enabled or not, with descriptions
+kterm plugins enable claude-usage     # takes effect immediately; running terminals are untouched
+kterm plugins disable claude-usage    # stops the plugin
+kterm reload                          # after editing ~/.config/kterm/config.json by hand
 ```
+
+Mistyped commands get a suggestion, and `kterm plugins enable` without an id lists the plugins you can enable. For Tab completion of commands and plugin ids, add `command -v kterm >/dev/null && eval "$(kterm completions zsh)"` to your shell config (`bash` likewise; fish: `command -q kterm; and kterm completions fish | source`).
+
+`enable`/`disable` write `"plugins": { "<id>": { "enabled": true } }` in `~/.config/kterm/config.json` (keeping your other entries, but rewriting the file with standard 2-space formatting; a symlinked file is updated in place). You can also edit it yourself.
+
+In `kterm plugins`, **ENABLED** means kTerm may use the plugin (its shortcuts work, it receives events, it may start at launch); **RUNNING** means its process is alive right now. An enabled plugin that only acts on a shortcut, like `voice`, shows `RUNNING no` until you press it.
 
 Enabling a third-party plugin is your decision to trust it: it runs as your user.
 
-- **Shortcuts**: a plugin's keys appear in the shortcut list (`⌘/`). Rebind or disable them in the same config as `"shortcuts": { "<id>.<command>": "<key>" }` (see the README).
+- **Shortcuts**: a plugin's keys appear in the shortcut list (`⌘/` or `kterm shortcuts`). Rebind or disable them in the same config as `"shortcuts": { "<id>.<command>": "<key>" }` (see the README).
 - **Status bar**: plugins show their status on the right. Items for the current terminal come first, then items for every terminal; with several plugins each group is labelled.
 - **Setup prompts**: a plugin that needs one-time setup (for example connecting a coding agent) says so in the status bar with the command to run. Plugin commands are run from any kTerm terminal as `"$KTERM_SEND" <id>.<command>`, e.g. `"$KTERM_SEND" claude-usage.setup`.
 - **Notices**: problems (invalid config, a plugin that cannot start, an agent that is not installed) appear briefly in the status bar.
@@ -25,9 +34,9 @@ Enabling a third-party plugin is your decision to trust it: it runs as your user
 ## Installing plugins
 
 - **Bundled** plugins (the table above) ship inside kTerm and only need enabling.
-- **Personal** plugins go in `<kTerm data dir>/plugins/<id>/` (on macOS `~/Library/Application Support/kterm/plugins/<id>/`): copy the folder with its `plugin.json` and executable there, enable it, restart kTerm. A personal plugin with the same id replaces the bundled one.
+- **Personal** plugins go in `<kTerm data dir>/plugins/<id>/` (on macOS `~/Library/Application Support/kterm/plugins/<id>/`): copy the folder with its `plugin.json` and executable there, then `kterm reload` and `kterm plugins enable <id>`. A personal plugin with the same id replaces the bundled one.
 
-kTerm reads manifests and the config once at startup. Invalid manifests are skipped and reported in the status bar.
+`kterm plugins` lists every plugin it finds and marks broken manifests as `invalid`; an enabled plugin that cannot be loaded is also reported in the status bar.
 
 ## Writing plugins
 
@@ -68,7 +77,8 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
 | Field | Meaning |
 |---|---|
 | `id` | Letters, digits, `-`, `_`. Must equal the folder name. |
-| `name` | Shown in messages. |
+| `name` | Shown in messages and `kterm plugins`. |
+| `description` | One line shown by `kterm plugins`, optional. |
 | `label` | Short name for the status bar group, optional (defaults to `name`). |
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
