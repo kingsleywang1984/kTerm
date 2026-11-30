@@ -1,0 +1,12 @@
+{
+  "id": "claude-attention",
+  "name": "Claude attention",
+  "label": "Claude",
+  "description": "Marks tabs whose Claude Code session is waiting for you (amber when it needs a permission)",
+  "command": "kterm-claude-attention",
+  "args": [],
+  "shortcuts": [],
+  "capabilities": ["badge"],
+  "requires": ["claude"],
+  "events": ["claude.stop", "claude.notification", "claude.postToolUse", "claude.userPromptSubmit", "claude.sessionEnd"]
+}

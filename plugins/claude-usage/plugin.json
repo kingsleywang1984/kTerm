@@ -8,5 +8,6 @@
   "shortcuts": [],
   "capabilities": ["status", "notice"],
   "startup": true,
-  "events": ["claude.statusline", "claude.sessionEnd", "claude-usage.setup", "claude-usage.setup-replace"]
+  "requires": ["claude"],
+  "events": ["claude.statusline", "claude.sessionEnd"]
 }

@@ -5,6 +5,7 @@ const USAGE: &str = r#"usage: kterm <command>
   plugins disable <id>     disable a plugin (takes effect immediately)
   shortcuts                list keyboard shortcuts
   reload                   re-read config.json and plugins
+  <plugin> [command]       run a plugin command, or list them (e.g. kterm claude setup)
   send <topic>             send JSON from stdin to plugins subscribed to <topic>
   completions <shell>      print Tab completion for bash, zsh or fish
   help                     show this help
@@ -65,7 +66,6 @@ fn suggest<'a>(word: &str, options: &[&'a str]) -> Option<&'a str> {
 fn complete_static(words: &[String]) -> Option<Vec<String>> {
     let owned = |list: &[&str]| list.iter().map(|w| w.to_string()).collect();
     match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] => Some(owned(COMMANDS)),
         ["plugins"] => Some(owned(PLUGIN_COMMANDS)),
         ["completions"] => Some(owned(SHELLS)),
         ["plugins", "enable" | "disable"] => None,
@@ -93,7 +93,16 @@ fn main() {
                 std::process::exit(2);
             }
         },
-        (false, None | Some("help" | "--help" | "-h")) => println!("{USAGE}"),
+        (false, None | Some("help" | "--help" | "-h")) => {
+            println!("{USAGE}");
+            let commands = plugin_commands();
+            if !commands.is_empty() {
+                println!("\nPlugin commands:");
+                for (id, name, description) in commands {
+                    println!("  {:<25}{description}", format!("{id} {name}"));
+                }
+            }
+        }
         (false, Some("completions")) => match rest.get(1).and_then(|shell| completion_script(shell)) {
             Some(script) => println!("{script}"),
             None => {
@@ -107,7 +116,8 @@ fn main() {
             _ => std::process::exit(command(rest)),
         },
         (false, Some(name)) if COMMANDS.contains(&name) => std::process::exit(command(rest)),
-        (false, Some(name)) => std::process::exit(unknown("command", name, COMMANDS)),
+        (false, Some(name @ "commands")) => std::process::exit(unknown("command", name, COMMANDS)),
+        (false, Some(name)) => std::process::exit(plugin_command(name, rest)),
     }
 }
 
@@ -137,14 +147,7 @@ fn forward(topic: &str) {
 #[cfg(unix)]
 fn command(args: &[String]) -> i32 {
     match std::env::var_os("KTERM_SOCKET").map(|socket| request(std::path::Path::new(&socket), args)) {
-        Some(Ok((0, text))) => {
-            println!("{text}");
-            0
-        }
-        Some(Ok((code, text))) => {
-            eprintln!("{text}");
-            code
-        }
+        Some(Ok(reply)) => report(reply),
         _ => {
             eprintln!("kterm: not running inside kTerm");
             1
@@ -152,26 +155,75 @@ fn command(args: &[String]) -> i32 {
     }
 }
 
+fn report((code, text): (i32, String)) -> i32 {
+    if code == 0 {
+        println!("{text}");
+    } else {
+        eprintln!("{text}");
+    }
+    code
+}
+
 #[cfg(unix)]
+fn plugin_command(name: &str, args: &[String]) -> i32 {
+    let Some(socket) = std::env::var_os("KTERM_SOCKET") else { return unknown("command", name, COMMANDS) };
+    match request(std::path::Path::new(&socket), args) {
+        Ok((2, text)) if text.starts_with("kterm: unknown command") => {
+            let ids = plugin_ids(&plugin_commands());
+            let options: Vec<&str> = COMMANDS.iter().copied().chain(ids.iter().map(String::as_str)).collect();
+            unknown("command", name, &options)
+        }
+        Ok(reply) => report(reply),
+        Err(_) => unknown("command", name, COMMANDS),
+    }
+}
+
+#[cfg(not(unix))]
+fn plugin_command(name: &str, _args: &[String]) -> i32 {
+    unknown("command", name, COMMANDS)
+}
+
+fn plugin_ids(commands: &[(String, String, String)]) -> Vec<String> {
+    let mut ids: Vec<String> = commands.iter().map(|(id, _, _)| id.clone()).collect();
+    ids.dedup();
+    ids
+}
+
+fn plugin_commands() -> Vec<(String, String, String)> {
+    let text = ask(&["commands".to_string()]).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some((parts.next()?.to_string(), parts.next()?.to_string(), parts.next().unwrap_or_default().to_string()))
+        })
+        .collect()
+}
+
 fn complete(words: &[String]) {
-    let candidates = complete_static(words).unwrap_or_else(|| {
-        let args = ["plugins".to_string(), "choices".into(), words[1].clone()];
-        std::env::var_os("KTERM_SOCKET")
-            .and_then(|socket| request(std::path::Path::new(&socket), &args).ok())
-            .filter(|(code, _)| *code == 0)
-            .map(|(_, text)| text.lines().map(String::from).collect())
-            .unwrap_or_default()
-    });
+    let candidates: Vec<String> = match words {
+        [] => COMMANDS.iter().map(|c| c.to_string()).chain(plugin_ids(&plugin_commands())).collect(),
+        [id] if !COMMANDS.contains(&id.as_str()) => {
+            plugin_commands().into_iter().filter(|(plugin, _, _)| plugin == id).map(|(_, name, _)| name).collect()
+        }
+        _ => complete_static(words).unwrap_or_else(|| {
+            let text = ask(&["plugins".to_string(), "choices".into(), words[1].clone()]).unwrap_or_default();
+            text.lines().map(String::from).collect()
+        }),
+    };
     for candidate in candidates {
         println!("{candidate}");
     }
 }
 
+#[cfg(unix)]
+fn ask(args: &[String]) -> Option<String> {
+    let socket = std::env::var_os("KTERM_SOCKET")?;
+    request(std::path::Path::new(&socket), args).ok().filter(|(code, _)| *code == 0).map(|(_, text)| text)
+}
+
 #[cfg(not(unix))]
-fn complete(words: &[String]) {
-    for candidate in complete_static(words).unwrap_or_default() {
-        println!("{candidate}");
-    }
+fn ask(_args: &[String]) -> Option<String> {
+    None
 }
 
 #[cfg(not(unix))]
@@ -225,7 +277,6 @@ mod checks {
 
     #[test]
     fn completes_static_words() {
-        assert_eq!(complete_static(&[]), Some(COMMANDS.iter().map(|c| c.to_string()).collect()));
         assert_eq!(complete_static(&["plugins".into()]), Some(vec!["enable".to_string(), "disable".into()]));
         assert_eq!(complete_static(&["completions".into()]), Some(vec!["bash".to_string(), "zsh".into(), "fish".into()]));
         assert_eq!(complete_static(&["plugins".into(), "enable".into()]), None);

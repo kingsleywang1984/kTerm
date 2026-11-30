@@ -1,3 +1,4 @@
+import { BadgeState } from "./badges";
 import { inlineRename, isRenaming } from "./rename";
 import { Workspace, workspaceName } from "./workspaces";
 
@@ -13,7 +14,7 @@ export class Sidebar {
 
   add(ws: Workspace): void {
     const li = document.createElement("li");
-    li.innerHTML = `<span class="title"></span>`;
+    li.innerHTML = `<span class="title"></span><span class="badge"></span>`;
     li.onclick = () => this.handlers.select(ws.id);
     const title = li.querySelector(".title") as HTMLElement;
     title.ondblclick = () =>
@@ -31,6 +32,11 @@ export class Sidebar {
   remove(id: number): void {
     this.items.get(id)?.remove();
     this.items.delete(id);
+  }
+
+  setBadge(id: number, state: BadgeState | undefined): void {
+    const badge = this.items.get(id)?.querySelector(".badge");
+    if (badge) badge.className = `badge ${state ?? ""}`;
   }
 
   setActive(id: number | undefined): void {

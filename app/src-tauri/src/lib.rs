@@ -135,7 +135,8 @@ struct Snapshot {
 
 impl Snapshot {
     fn load(search: &[(PathBuf, bool)], config: &plugins::Config) -> Self {
-        let (found, errors) = plugins::discover(search, config);
+        let (found, mut errors) = plugins::discover(search, config);
+        errors.extend(requirement_errors(&found));
         let active: Vec<&plugins::Manifest> = found.iter().filter_map(plugins::Found::active).collect();
         let shortcuts = shortcuts::resolve(shortcuts::Platform::current(), &active, &config.shortcuts);
         Self { found, errors, shortcuts }
@@ -302,19 +303,57 @@ fn plugins_table(found: &[plugins::Found], running: &[String]) -> String {
     if found.is_empty() {
         return "No plugins found.".into();
     }
-    let header = ["ID", "ENABLED", "RUNNING", "SOURCE", "NAME", "DESCRIPTION"].map(String::from).to_vec();
     let yes_no = |b: bool| if b { "yes" } else { "no" }.to_string();
-    let rows = found.iter().map(|f| {
+    let requires = |f: &plugins::Found| f.manifest.as_ref().map(|m| m.requires.clone()).unwrap_or_default();
+    let installed = |id: &str| found.iter().any(|f| f.id == id);
+    let row = |f: &plugins::Found, label: String| {
         let (run, name, description) = match &f.manifest {
-            Ok(m) => (yes_no(running.contains(&f.id)), m.name.clone(), m.description.clone().unwrap_or_default()),
+            Ok(m) => {
+                let missing: Vec<&String> = m.requires.iter().filter(|r| !installed(r)).collect();
+                let note = missing.iter().map(|r| format!(" (requires {r} — not installed)")).collect::<String>();
+                (yes_no(running.contains(&f.id)), m.name.clone(), m.description.clone().unwrap_or_default() + &note)
+            }
             Err(e) => ("—".into(), "—".into(), format!("invalid: {e}")),
         };
-        vec![f.id.clone(), yes_no(f.enabled), run, if f.bundled { "bundled" } else { "personal" }.into(), name, description]
-    });
+        vec![label, yes_no(f.enabled), run, if f.bundled { "bundled" } else { "personal" }.into(), name, description]
+    };
+    fn walk<'a>(
+        found: &'a [plugins::Found],
+        plugin: &'a plugins::Found,
+        label: String,
+        indent: String,
+        path: &mut Vec<&'a str>,
+        out: &mut Vec<(&'a plugins::Found, String)>,
+    ) {
+        out.push((plugin, label));
+        path.push(&plugin.id);
+        let children: Vec<&plugins::Found> = found
+            .iter()
+            .filter(|f| !path.contains(&f.id.as_str()) && f.manifest.as_ref().is_ok_and(|m| m.requires.contains(&plugin.id)))
+            .collect();
+        for (i, child) in children.iter().enumerate() {
+            let last = i + 1 == children.len();
+            let label = format!("{indent}{}{}", if last { "└─ " } else { "├─ " }, child.id);
+            let indent = format!("{indent}{}", if last { "   " } else { "│  " });
+            walk(found, child, label, indent, path, out);
+        }
+        path.pop();
+    }
+    let mut ordered = Vec::new();
+    for plugin in found.iter().filter(|f| requires(f).iter().all(|r| !installed(r))) {
+        walk(found, plugin, plugin.id.clone(), String::new(), &mut Vec::new(), &mut ordered);
+    }
+    for plugin in found {
+        if !ordered.iter().any(|(f, _)| f.id == plugin.id) {
+            walk(found, plugin, plugin.id.clone(), String::new(), &mut Vec::new(), &mut ordered);
+        }
+    }
+    let header = ["ID", "ENABLED", "RUNNING", "SOURCE", "NAME", "DESCRIPTION"].map(String::from).to_vec();
+    let rows = ordered.into_iter().map(|(f, label)| row(f, label));
     let mut lines = align(&std::iter::once(header).chain(rows).collect::<Vec<_>>());
     lines.push(String::new());
     lines.push("Enabled plugins start on their shortcut, an event, or at launch.".into());
-    lines.push("Enable with: kterm plugins enable <id>".into());
+    lines.push("Enable with: kterm plugins enable <id>; see a plugin's commands with: kterm <id>".into());
     lines.join("\n")
 }
 
@@ -338,6 +377,53 @@ fn choices_line(found: &[plugins::Found], enabling: bool) -> String {
     if ids.is_empty() { format!("No plugins to {verb}.") } else { format!("Plugins you can {verb}: {}", ids.join(", ")) }
 }
 
+fn manifest<'a>(found: &'a [plugins::Found], id: &str) -> Option<&'a plugins::Manifest> {
+    found.iter().find(|f| f.id == id).and_then(|f| f.manifest.as_ref().ok())
+}
+
+fn requirements(found: &[plugins::Found], id: &str) -> Vec<String> {
+    let mut all: Vec<String> = Vec::new();
+    let mut pending = vec![id.to_string()];
+    while let Some(next) = pending.pop() {
+        for required in manifest(found, &next).into_iter().flat_map(|m| &m.requires) {
+            if required != id && !all.contains(required) {
+                all.push(required.clone());
+                pending.push(required.clone());
+            }
+        }
+    }
+    all
+}
+
+fn dependents(found: &[plugins::Found], id: &str) -> Vec<String> {
+    found.iter().filter(|f| f.active().is_some_and(|m| m.requires.iter().any(|r| r == id))).map(|f| f.id.clone()).collect()
+}
+
+fn disable_plan(found: &[plugins::Found], id: &str) -> Result<Vec<String>, Vec<String>> {
+    if !found.iter().any(|f| f.id == id && f.enabled) {
+        return Ok(Vec::new());
+    }
+    let cycle = requirements(found, id);
+    let together: Vec<String> = dependents(found, id).into_iter().filter(|d| cycle.contains(d)).collect();
+    let leaving: Vec<&str> = together.iter().map(String::as_str).chain(std::iter::once(id)).collect();
+    let mut blocking: Vec<String> = Vec::new();
+    for dependent in leaving.iter().flat_map(|l| dependents(found, l)) {
+        if !leaving.contains(&dependent.as_str()) && !blocking.contains(&dependent) {
+            blocking.push(dependent);
+        }
+    }
+    if blocking.is_empty() { Ok(together) } else { Err(blocking) }
+}
+
+fn requirement_errors(found: &[plugins::Found]) -> Vec<String> {
+    let enabled = |id: &str| found.iter().any(|f| f.id == id && f.active().is_some());
+    found
+        .iter()
+        .filter_map(|f| f.active().map(|m| (f, m)))
+        .flat_map(|(f, m)| m.requires.iter().filter(|r| !enabled(r)).map(move |r| format!("{}: requires {r} (kterm plugins enable {r})", f.id)))
+        .collect()
+}
+
 fn set_plugin(app: &AppHandle, id: &str, enabled: bool) -> (i32, String) {
     let kterm = app.state::<Kterm>();
     let Some(path) = kterm.config_path.as_deref() else { return (1, "kterm: cannot locate the config file".into()) };
@@ -352,11 +438,67 @@ fn set_plugin(app: &AppHandle, id: &str, enabled: bool) -> (i32, String) {
         Some(Err(e)) if enabled => return (1, format!("kterm: {id} cannot be enabled: {e}")),
         Some(manifest) => manifest.as_ref().map(|m| m.name.clone()).unwrap_or_else(|_| id.to_string()),
     };
-    if let Err(e) = plugins::set_enabled(path, id, enabled) {
+    let extra: Vec<String> = if enabled {
+        let needed = requirements(&found, id);
+        if let Some(missing) = needed.iter().find(|r| manifest(&found, r).is_none()) {
+            return (1, format!("kterm: {id} requires {missing}, which is not installed or invalid"));
+        }
+        needed.into_iter().filter(|r| !found.iter().any(|f| f.id == *r && f.enabled)).collect()
+    } else {
+        match disable_plan(&found, id) {
+            Ok(together) => together,
+            Err(blocking) => {
+                let (verb, them) = if blocking.len() == 1 { ("requires", "it") } else { ("require", "them") };
+                return (1, format!("kterm: {} {verb} {id}; disable {them} first.", blocking.join(", ")));
+            }
+        }
+    };
+    let ids: Vec<&str> = extra.iter().map(String::as_str).chain(std::iter::once(id)).collect();
+    if let Err(e) = plugins::set_enabled(path, &ids, enabled) {
         return (1, format!("kterm: {e}"));
     }
+    let also = if extra.is_empty() { String::new() } else { format!(" (and {})", extra.join(", ")) };
     match reload(app) {
-        Ok((_, notices)) => (0, with_notices(format!("{} {name}.", if enabled { "Enabled" } else { "Disabled" }), &notices)),
+        Ok((_, notices)) => (0, with_notices(format!("{} {name}{also}.", if enabled { "Enabled" } else { "Disabled" }), &notices)),
+        Err(e) => (1, format!("kterm: {e}")),
+    }
+}
+
+const UNKNOWN_COMMAND: &str = "kterm: unknown command (see kterm help)";
+
+fn plugin_commands(found: &[plugins::Found]) -> Vec<(String, String, String)> {
+    found
+        .iter()
+        .filter_map(|f| f.active().map(|m| (f, m)))
+        .flat_map(|(f, m)| m.commands.iter().map(move |c| (f.id.clone(), c.name.clone(), c.description.clone())))
+        .collect()
+}
+
+fn run_plugin_command(app: &AppHandle, id: &str, name: Option<&str>) -> (i32, String) {
+    let kterm = app.state::<Kterm>();
+    let snapshot = kterm.snapshot();
+    let Some(plugin) = snapshot.found.iter().find(|f| f.id == id) else {
+        return (2, UNKNOWN_COMMAND.into());
+    };
+    let Some(manifest) = plugin.active() else {
+        return (1, format!("kterm: {id} is not enabled (kterm plugins enable {id})"));
+    };
+    let listing = || {
+        let rows: Vec<Vec<String>> = manifest.commands.iter().map(|c| vec![format!("kterm {id} {}", c.name), c.description.clone()]).collect();
+        if rows.is_empty() { format!("{} has no commands.", manifest.name) } else { align(&rows).join("\n") }
+    };
+    let Some(name) = name else { return (0, listing()) };
+    if !manifest.commands.iter().any(|c| c.name == name) {
+        return (2, format!("kterm: {id} has no command '{name}'.\n{}", listing()));
+    }
+    let event = plugins::Event {
+        topic: format!("{id}.{name}"),
+        terminal: 0,
+        data: serde_json::value::RawValue::from_string("{}".into()).expect("valid JSON"),
+    };
+    let (on_line, on_exit) = plugin_callbacks(app, manifest);
+    match app.state::<PluginHost>().deliver(manifest, &plugin.dir, &event, on_line, on_exit) {
+        Ok(()) => (0, format!("Sent '{name}' to {}; the result appears in kTerm's status bar.", manifest.name)),
         Err(e) => (1, format!("kterm: {e}")),
     }
 }
@@ -382,8 +524,14 @@ fn run_command(app: &AppHandle, args: &[&str]) -> (i32, String) {
             Ok((all, _)) => (0, with_notices("Reloaded config and plugins.".into(), &all)),
             Err(e) => (1, format!("kterm: {e}")),
         },
-        ["plugins" | "shortcuts" | "reload", ..] => (2, "kterm: unexpected arguments (see kterm help)".into()),
-        _ => (2, "kterm: unknown command (see kterm help)".into()),
+        ["commands"] => {
+            let lines = plugin_commands(&kterm.snapshot().found).into_iter().map(|(id, name, description)| format!("{id}\t{name}\t{description}"));
+            (0, lines.collect::<Vec<_>>().join("\n"))
+        }
+        ["plugins" | "shortcuts" | "reload" | "commands", ..] => (2, "kterm: unexpected arguments (see kterm help)".into()),
+        [id] => run_plugin_command(app, id, None),
+        [id, name] => run_plugin_command(app, id, Some(name)),
+        _ => (2, UNKNOWN_COMMAND.into()),
     }
 }
 
@@ -401,7 +549,7 @@ fn start_event_channel(app: &AppHandle) -> EventChannel {
         let (host, kterm) = (handle.state::<PluginHost>(), handle.state::<Kterm>());
         let snapshot = kterm.snapshot();
         for plugin in &snapshot.found {
-            if let Some(manifest) = plugin.active().filter(|m| m.events.contains(&event.topic)) {
+            if let Some(manifest) = plugin.active().filter(|m| m.subscribes(&event.topic)) {
                 let (on_line, on_exit) = plugin_callbacks(&handle, manifest);
                 let _ = host.deliver(manifest, &plugin.dir, &event, on_line, on_exit);
             }
@@ -500,6 +648,61 @@ mod tests {
                 .map_err(String::from),
             enabled,
         }
+    }
+
+    fn requiring(id: &str, enabled: bool, requires: &[&str]) -> plugins::Found {
+        let mut plugin = found(id, enabled, Ok(id));
+        if let Ok(m) = &mut plugin.manifest {
+            m.requires = requires.iter().map(|r| r.to_string()).collect();
+        }
+        plugin
+    }
+
+    #[test]
+    fn plugin_commands_list_only_enabled_plugins() {
+        let mut bridge = found("claude", true, Ok("Claude Code"));
+        let mut off = found("other", false, Ok("Other"));
+        for plugin in [&mut bridge, &mut off] {
+            if let Ok(m) = &mut plugin.manifest {
+                m.commands = vec![plugins::PluginCommand { name: "setup".into(), description: "Connect".into() }];
+            }
+        }
+        assert_eq!(plugin_commands(&[bridge, off]), [("claude".to_string(), "setup".to_string(), "Connect".to_string())]);
+    }
+
+    #[test]
+    fn requirements_dependents_and_missing_requirements() {
+        let all = [
+            requiring("attention", true, &["bridge"]),
+            requiring("bridge", false, &["base"]),
+            requiring("base", false, &[]),
+            requiring("usage", true, &["bridge"]),
+            requiring("orphan", true, &["gone"]),
+        ];
+        assert_eq!(requirements(&all, "attention"), ["bridge", "base"]);
+        assert_eq!(dependents(&all, "bridge"), ["attention", "usage"]);
+        let cycle = [requiring("a", true, &["b"]), requiring("b", true, &["a"])];
+        assert_eq!(disable_plan(&cycle, "a"), Ok(vec!["b".to_string()]));
+        let blocked = [requiring("a", true, &["b"]), requiring("b", true, &["a"]), requiring("c", true, &["b"])];
+        assert_eq!(disable_plan(&blocked, "a"), Err(vec!["c".to_string()]));
+        assert_eq!(disable_plan(&all, "bridge"), Ok(vec![]));
+        assert_eq!(disable_plan(&all, "base"), Ok(vec![]));
+        assert_eq!(requirements(&cycle, "a"), ["b"]);
+        assert_eq!(
+            requirement_errors(&all),
+            [
+                "attention: requires bridge (kterm plugins enable bridge)",
+                "usage: requires bridge (kterm plugins enable bridge)",
+                "orphan: requires gone (kterm plugins enable gone)"
+            ]
+        );
+        let table = plugins_table(&all, &[]);
+        let width = table.find("ENABLED").unwrap();
+        let ids: Vec<String> = table.lines().skip(1).take(5).map(|l| l.chars().take(width).collect::<String>().trim_end().to_string()).collect();
+        assert_eq!(ids, ["base", "└─ bridge", "   ├─ attention", "   └─ usage", "orphan"]);
+        assert!(table.contains("(requires gone — not installed)"));
+        let cycle_table = plugins_table(&cycle, &[]);
+        assert!(cycle_table.contains("\na ") && cycle_table.contains("└─ b"));
     }
 
     #[test]
