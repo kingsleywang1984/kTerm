@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const MAX_PATCH_BYTES: usize = 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8 * 1024;
+const MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
@@ -35,8 +35,10 @@ pub struct FileChange {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Patch {
-    pub text: String,
+pub struct Versions {
+    pub old: Option<String>,
+    pub new: Option<String>,
+    pub binary: bool,
     pub truncated: bool,
 }
 
@@ -94,33 +96,86 @@ pub fn summary(target: &DiffTarget) -> Result<Vec<FileChange>, String> {
     let range = range(&root, target)?;
     let mut changes = tracked_changes(&root, &range)?;
     if matches!(target, DiffTarget::WorkTree { .. }) {
-        for path in untracked(&root, None)? {
-            changes.push(untracked_change(&root, path));
-        }
+        let untracked = untracked(&root, None)?;
+        changes.retain(|c| c.status != Status::Deleted || !untracked.contains(&c.path));
+        changes.extend(untracked.into_iter().map(|path| untracked_change(&root, path)));
     }
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(changes)
 }
 
-pub fn patch(target: &DiffTarget, path: &str, old_path: Option<&str>) -> Result<Patch, String> {
-    let root = repo_root(target_dir(target))?;
-    let is_untracked =
-        matches!(target, DiffTarget::WorkTree { .. }) && !untracked(&root, Some(path))?.is_empty();
-    let mut args: Vec<String> = ["diff", "--no-ext-diff", "--no-textconv"].map(String::from).into();
-    if is_untracked {
-        args.extend(["--no-index", "--", "/dev/null", path].map(String::from));
-    } else {
-        args.push("--find-renames".into());
-        args.extend(range(&root, target)?);
-        args.push("--".into());
-        args.extend(old_path.map(String::from));
-        args.push(path.into());
+enum Side {
+    Missing,
+    Text(String),
+    TooBig,
+}
+
+fn read_capped(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_FILE_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
+}
+
+fn subproject(sha: &str) -> Side {
+    Side::Text(format!("Subproject commit {}\n", sha.trim()))
+}
+
+fn stored(root: &Path, rev: &str, path: &str, filters: bool) -> Result<Side, String> {
+    let object = format!("{rev}:{path}");
+    match git(root, &["cat-file", "-t", &object]).as_deref().map(str::trim) {
+        Ok("commit") => Ok(subproject(&git(root, &["rev-parse", &object])?)),
+        Ok("blob") => {
+            let args: &[&str] = if filters { &["cat-file", "--filters", &object] } else { &["cat-file", "blob", &object] };
+            Ok(git_capped(root, args, &[0], MAX_FILE_BYTES)?.map_or(Side::TooBig, Side::Text))
+        }
+        _ => Ok(Side::Missing),
     }
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    Ok(match git_capped(&root, &args, &[0, 1], MAX_PATCH_BYTES)? {
-        Some(text) => Patch { text, truncated: false },
-        None => Patch { text: String::new(), truncated: true },
-    })
+}
+
+fn on_disk(root: &Path, path: &str) -> Result<Side, String> {
+    let full = root.join(path);
+    let Ok(meta) = std::fs::symlink_metadata(&full) else { return Ok(Side::Missing) };
+    if meta.is_symlink() {
+        return Ok(std::fs::read_link(&full).map_or(Side::Missing, |target| Side::Text(target.to_string_lossy().into_owned())));
+    }
+    if meta.is_dir() {
+        if !full.join(".git").exists() {
+            return Ok(Side::Missing);
+        }
+        return Ok(git(&full, &["rev-parse", "HEAD"]).map_or(Side::Missing, |sha| subproject(&sha)));
+    }
+    let bytes = read_capped(&full).map_err(|e| e.to_string())?;
+    Ok(if bytes.len() > MAX_FILE_BYTES { Side::TooBig } else { Side::Text(String::from_utf8_lossy(&bytes).into_owned()) })
+}
+
+fn filtered(root: &Path, paths: &[&str]) -> Result<bool, String> {
+    let mut args = vec!["check-attr", "filter", "--"];
+    args.extend(paths);
+    let out = git(root, &args)?;
+    Ok(out.lines().filter_map(|line| line.rsplit(": ").next()).any(|value| !["unspecified", "unset", "set"].contains(&value)))
+}
+
+pub fn versions(target: &DiffTarget, path: &str, old_path: Option<&str>) -> Result<Versions, String> {
+    let root = repo_root(target_dir(target))?;
+    if filtered(&root, &[path, old_path.unwrap_or(path)])? {
+        return Ok(Versions { old: None, new: None, binary: true, truncated: false });
+    }
+    let base = base(&root, target)?;
+    let work_tree = matches!(target, DiffTarget::WorkTree { .. });
+    let untracked = work_tree && !untracked(&root, Some(path))?.is_empty();
+    let old = if base == EMPTY_TREE || untracked { Side::Missing } else { stored(&root, &base, old_path.unwrap_or(path), work_tree)? };
+    let new = if work_tree { on_disk(&root, path)? } else { stored(&root, &head_ref(target), path, false)? };
+    let truncated = matches!(old, Side::TooBig) || matches!(new, Side::TooBig);
+    let binary = [&old, &new].iter().any(|side| matches!(side, Side::Text(t) if is_binary(t.as_bytes())));
+    let text = |side: Side| match side {
+        Side::Text(text) if !truncated && !binary => Some(text),
+        _ => None,
+    };
+    Ok(Versions { old: text(old), new: text(new), binary, truncated })
 }
 
 fn target_dir(target: &DiffTarget) -> &Path {
@@ -220,12 +275,9 @@ fn untracked(root: &Path, path: Option<&str>) -> Result<Vec<String>, String> {
 fn untracked_change(root: &Path, path: String) -> FileChange {
     let full = root.join(&path);
     let regular = std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_file());
-    let mut bytes = Vec::new();
-    if regular {
-        let _ = std::fs::File::open(&full).map(|f| f.take(MAX_PATCH_BYTES as u64 + 1).read_to_end(&mut bytes));
-    }
-    let binary = !regular || bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0);
-    let additions = if binary || bytes.len() > MAX_PATCH_BYTES {
+    let bytes = if regular { read_capped(&full).unwrap_or_default() } else { Vec::new() };
+    let binary = !regular || is_binary(&bytes);
+    let additions = if binary || bytes.len() > MAX_FILE_BYTES {
         0
     } else {
         let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
@@ -334,7 +386,8 @@ mod tests {
         std::fs::write(dir.path().join("bin.dat"), [0u8, 1, 2, 0, 255]).unwrap();
         let target = work_tree(dir.path());
         assert!(find(&summary(&target).unwrap(), "bin.dat").binary);
-        assert!(patch(&target, "bin.dat", None).is_ok());
+        let versions = versions(&target, "bin.dat", None).unwrap();
+        assert!(versions.binary && versions.old.is_none() && versions.new.is_none());
     }
 
     #[test]
@@ -342,21 +395,77 @@ mod tests {
         let dir = repo();
         let d = dir.path();
         run(d, &["checkout", "-q", "-b", "feat"]);
-        commit_file(d, "big.txt", &"0123456789abcdef\n".repeat(128 * 1024));
-        let result = patch(&work_tree(d), "big.txt", None).unwrap();
-        assert!(result.truncated);
-        assert!(result.text.is_empty());
+        commit_file(d, "big.txt", &"0123456789abcdef\n".repeat(320 * 1024));
+        let result = versions(&work_tree(d), "big.txt", None).unwrap();
+        assert!(result.truncated && result.old.is_none() && result.new.is_none());
     }
 
     #[test]
-    fn patch_shows_untracked_and_tracked_changes() {
+    fn versions_cover_modified_added_deleted_and_renamed() {
         let dir = repo();
         let d = dir.path();
+        commit_file(d, "old.txt", "moved\n");
+        commit_file(d, "gone.txt", "bye\n");
+        run(d, &["checkout", "-q", "-b", "feat"]);
         std::fs::write(d.join("README"), "changed\n").unwrap();
         std::fs::write(d.join("new.txt"), "hello\n").unwrap();
+        std::fs::remove_file(d.join("gone.txt")).unwrap();
+        run(d, &["mv", "old.txt", "renamed.txt"]);
         let target = work_tree(d);
-        assert!(patch(&target, "README", None).unwrap().text.contains("+changed"));
-        assert!(patch(&target, "new.txt", None).unwrap().text.contains("+hello"));
+        let pair = |path: &str, old: Option<&str>| {
+            let v = versions(&target, path, old).unwrap();
+            (v.old, v.new)
+        };
+        assert_eq!(pair("README", None), (Some("init\n".into()), Some("changed\n".into())));
+        assert_eq!(pair("new.txt", None), (None, Some("hello\n".into())));
+        assert_eq!(pair("gone.txt", None), (Some("bye\n".into()), None));
+        assert_eq!(pair("renamed.txt", Some("old.txt")), (Some("moved\n".into()), Some("moved\n".into())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn versions_handle_symlinks_untracked_shadows_submodules_and_filters() {
+        let dir = repo();
+        let d = dir.path();
+        std::os::unix::fs::symlink("a.txt", d.join("link")).unwrap();
+        commit_file(d, "shadow.json", "old\n");
+        commit_file(d, ".gitattributes", "*.bin filter=lfs\n*.txt -filter\n");
+        commit_file(d, "foo/x.txt", "nested\n");
+        commit_file(d, "data.bin", "pointer\n");
+        let sha = run(d, &["rev-parse", "HEAD"]).trim().to_string();
+        run(d, &["update-index", "--add", "--cacheinfo", &format!("160000,{sha},sub")]);
+        run(d, &["commit", "-q", "-m", "submodule"]);
+        run(d, &["checkout", "-q", "-b", "feat"]);
+        std::fs::remove_file(d.join("link")).unwrap();
+        std::os::unix::fs::symlink("b.txt", d.join("link")).unwrap();
+        run(d, &["rm", "-q", "--cached", "shadow.json"]);
+        std::fs::write(d.join("shadow.json"), "new\n").unwrap();
+        std::fs::write(d.join("data.bin"), "real content\n").unwrap();
+        run(d, &["rm", "-q", "-r", "foo"]);
+        std::fs::write(d.join("foo"), "file now\n").unwrap();
+        std::fs::create_dir(d.join("sub")).unwrap();
+        let target = work_tree(d);
+        let shadows: Vec<Status> = summary(&target).unwrap().into_iter().filter(|c| c.path == "shadow.json").map(|c| c.status).collect();
+        assert_eq!(shadows, [Status::Added]);
+        let v = |path: &str| versions(&target, path, None).unwrap();
+        assert_eq!((v("link").old.as_deref(), v("link").new.as_deref()), (Some("a.txt"), Some("b.txt")));
+        assert_eq!((v("shadow.json").old, v("shadow.json").new.as_deref()), (None, Some("new\n")));
+        assert_eq!((v("sub").old, v("sub").new), (Some(format!("Subproject commit {sha}\n")), None));
+        assert!(v("data.bin").binary);
+        assert_eq!((v("foo").old, v("foo").new.as_deref()), (None, Some("file now\n")));
+        assert!(!v("foo/x.txt").binary);
+    }
+
+    #[test]
+    fn branch_versions_ignore_the_working_tree() {
+        let dir = repo();
+        let d = dir.path();
+        run(d, &["checkout", "-q", "-b", "feat"]);
+        commit_file(d, "README", "on feat\n");
+        std::fs::write(d.join("README"), "uncommitted\n").unwrap();
+        let target = DiffTarget::Branch { root: d.to_path_buf(), branch: "feat".into() };
+        let v = versions(&target, "README", None).unwrap();
+        assert_eq!((v.old.as_deref(), v.new.as_deref()), (Some("init\n"), Some("on feat\n")));
     }
 
     #[test]
@@ -366,8 +475,8 @@ mod tests {
         commit_file(d, "[id].tsx", "old\n");
         std::fs::write(d.join("[id].tsx"), "new\n").unwrap();
         std::fs::write(d.join("i.tsx"), "untracked\n").unwrap();
-        let text = patch(&work_tree(d), "[id].tsx", None).unwrap().text;
-        assert!(text.contains("-old"), "{text}");
+        let v = versions(&work_tree(d), "[id].tsx", None).unwrap();
+        assert_eq!((v.old.as_deref(), v.new.as_deref()), (Some("old\n"), Some("new\n")));
     }
 
     #[test]
@@ -418,7 +527,7 @@ mod tests {
         std::fs::create_dir_all(d.join("docs")).unwrap();
         let target = DiffTarget::Branch { root: d.to_path_buf(), branch: "docs".into() };
         assert_eq!(paths(&summary(&target).unwrap()), ["docs/a.md"]);
-        assert!(patch(&target, "docs/a.md", None).unwrap().text.contains("+a"));
+        assert_eq!(versions(&target, "docs/a.md", None).unwrap().new.as_deref(), Some("a\n"));
     }
 
     #[test]
@@ -435,15 +544,13 @@ mod tests {
     }
 
     #[test]
-    fn user_git_config_does_not_change_patch_format() {
+    fn user_git_config_does_not_change_versions() {
         let dir = repo();
         let d = dir.path();
         run(d, &["config", "color.ui", "always"]);
-        run(d, &["config", "diff.external", "echo EXTERNAL"]);
         std::fs::write(d.join("README"), "changed\n").unwrap();
-        let text = patch(&work_tree(d), "README", None).unwrap().text;
-        assert!(text.contains("+changed"), "{text}");
-        assert!(!text.contains('\x1b'));
+        let v = versions(&work_tree(d), "README", None).unwrap();
+        assert_eq!((v.old.as_deref(), v.new.as_deref()), (Some("init\n"), Some("changed\n")));
     }
 
     #[cfg(unix)]
