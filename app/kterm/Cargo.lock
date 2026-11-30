@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "kterm-send"
+name = "kterm"
 version = "0.1.0"
