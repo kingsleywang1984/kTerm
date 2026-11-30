@@ -118,8 +118,8 @@ async fn diff_summary(target: DiffTarget) -> Result<Vec<diff::FileChange>, Strin
 }
 
 #[tauri::command]
-async fn diff_patch(target: DiffTarget, path: String, old_path: Option<String>) -> Result<diff::Patch, String> {
-    diff::patch(&target, &path, old_path.as_deref())
+async fn diff_versions(target: DiffTarget, path: String, old_path: Option<String>) -> Result<diff::Versions, String> {
+    diff::versions(&target, &path, old_path.as_deref())
 }
 
 #[tauri::command]
@@ -473,7 +473,7 @@ pub fn run() {
             app.manage(start_event_channel(app.handle()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_patch, git_targets, startup_config, start_plugins, plugin_command, plugin_focus, stress_mode, mark])
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, startup_config, start_plugins, plugin_command, plugin_focus, stress_mode, mark])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {

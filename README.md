@@ -4,7 +4,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 
 - Workspaces in a sidebar, terminal tabs inside each workspace
 - Status bar with the active terminal's path, branch and pinned worktree
-- Read-only, syntax-highlighted diff of a worktree or branch (`⌘D`)
+- Read-only, IDE-style diff of a worktree or branch (`⌘D`): side by side or inline, syntax highlighting, unchanged code folded, `]` / `[` to jump between changes
 - Pick or pin a worktree/branch for a terminal (`⌘G`)
 - Plugins for optional features; bundled: local, mixed Chinese/English dictation (`⌘⇧M`) and Claude Code usage in the status bar
 - Low memory over long uptimes: only the visible terminal holds a GPU renderer, PTY output is flow-controlled
@@ -46,7 +46,7 @@ To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugin
 
 ## Shortcuts
 
-Press `⌘/` in kTerm (or run `kterm shortcuts`) to see every shortcut, including plugin shortcuts and your changes. The table below lists the macOS defaults; other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …), see `app/src-tauri/src/shortcuts.rs`.
+Press `⌘/` in kTerm (or run `kterm shortcuts`) to see every global shortcut, including plugin shortcuts and your changes (keys that only work inside the diff view, like `]` / `[`, are listed in the table below). The table below lists the macOS defaults; other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …), see `app/src-tauri/src/shortcuts.rs`.
 
 | Shortcut | Action |
 |---|---|
@@ -59,6 +59,7 @@ Press `⌘/` in kTerm (or run `kterm shortcuts`) to see every shortcut, includin
 | `⌘D` | Toggle the diff view for the current terminal |
 | `⌘G` | Git panel: pick a worktree or branch to pin to this terminal |
 | `⌘R` | Refresh the diff view |
+| `]` / `[` | Next / previous change in the diff view |
 | `⌘B` | Collapse / expand the left panel |
 | `⌘⇧M` | Toggle voice input (voice plugin) |
 | `⌘/` | Show all shortcuts |
