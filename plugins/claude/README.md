@@ -42,6 +42,19 @@ It adds to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`), af
 
 Only missing entries are added, so running it again changes nothing, and your other hooks stay. If you already have a status line (for example claude-hud), it is kept and the hooks are added anyway; Claude usage then needs `kterm claude setup-replace` to take over the status line. If a running Claude session does not pick the change up, restart it or open `/hooks` in it. Outside kTerm the commands do nothing.
 
+## Agent state
+
+The plugin turns the hooks into a generic agent state per terminal and reports it to kTerm (`agentState`), which publishes it as the `agent.state` event for other plugins.
+
+| Hook | State |
+|---|---|
+| `UserPromptSubmit`, `PostToolUse` | `busy` |
+| `Stop` | `idle` |
+| `Notification` that needs you (permission or question) | `waiting`, with the message as detail |
+| `SessionEnd` | cleared |
+
+It is reported only when it changes.
+
 ## Limitations
 
 - Claude must run directly in a kTerm terminal (not inside tmux, screen or ssh).
