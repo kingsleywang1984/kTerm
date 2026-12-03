@@ -88,7 +88,8 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
 | `shortcuts` | `key` (see below) and the `command` name sent to the plugin when it is pressed. |
-| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `card`, `assistant`, `terminals.read`, `terminals.control`. |
+| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `resume`, `card`, `assistant`, `terminals.read`, `terminals.control`. |
+| `resume` | Executables the plugin may ask kTerm to run when restoring a session, optional: `["claude"]`. Needed for the `resume` capability; see [Session restore](#session-restore). |
 | `commands` | Commands users run as `kterm <id> <name>`, optional: `[{ "name", "description" }]`. Each is delivered as an `event` on topic `<id>.<name>` (terminal `0`, data `{}`); no need to list them in `events`. Ids that clash with built-in commands are rejected. |
 | `requires` | Ids of plugins this one needs, optional. `kterm plugins enable` enables them too; `disable` refuses while they are needed; a missing requirement is reported in the status bar. |
 | `startup` | Start the plugin once at kTerm launch with a `startup` message, optional. Use it for checks. |
@@ -138,6 +139,7 @@ Plugin → kTerm (stdout):
 {"type":"notice","text":"Claude: Claude Code not found"}
 {"type":"insertText","text":"please review this PR"}
 {"type":"badge","terminal":7,"state":"waiting"}
+{"type":"resume","terminal":7,"cwd":"/work/api","command":["claude","--resume","<id>"]}
 {"type":"agentState","terminal":7,"agent":"claude","state":"waiting","detail":"Claude needs your permission to use Bash"}
 {"type":"call","id":1,"action":"terminals.output","args":{"terminal":7,"lines":50}}
 {"type":"card","id":"c1","terminal":7,"title":"api: Claude wants to run rm -rf build","detail":"…","actions":[{"id":"focus","label":"Go to terminal"}]}
@@ -153,6 +155,7 @@ Plugin → kTerm (stdout):
 - `insertText` (needs `insertText`): typed into the active terminal as keyboard input. Control characters (including newlines and escape sequences) are removed, so a plugin can never press Enter. Consecutive inserts into the same terminal are separated by one space unless the user typed in between.
 
 - `agentState` (needs `agentState`): the state of a coding agent in terminal `terminal`: `state` is `busy`, `idle`, `waiting` or `null` (cleared); `agent` names the tool and `detail` is optional text. kTerm keeps the latest per terminal, publishes it as the `agent.state` event (`{agent, state, detail, plugin}`) and drops it when the terminal closes or the plugin exits; on exit it also publishes `agent.state` with `state: null` for each of the plugin's terminals. Report it only when it changes.
+- `resume` (needs `resume`): see [Session restore](#session-restore).
 - `call` (needs the capability of its action): see [Calls](#calls).
 - `card` (needs `card`): see [Cards](#cards).
 - `assistantMessage` (needs `assistant`) and `userMessage`: see [Assistant](#assistant).
@@ -204,6 +207,22 @@ Each action has a permission level, `allow` (run it), `ask` (show a confirmation
 ```
 
 Confirmation cards are shown even while the window is unfocused or the user is typing, and wait until answered. A plugin can have one pending confirmation; another `ask` call meanwhile is denied. `outcome` is `allowed`, `confirmed`, `cancelled`, `denied` or `error`.
+
+### Session restore
+
+A plugin that knows how to resume an agent session in a terminal reports it with `resume`; at the next launch kTerm recreates those terminals and runs the command. Plain shells are never restored. Session restore is available on macOS and Linux only; on Windows nothing is saved or restored.
+
+```json
+{"type":"resume","terminal":7,"cwd":"/work/api","command":["claude","--resume","<id>"]}
+{"type":"resume","terminal":7,"command":null}
+```
+
+- `command` is the resume command, `cwd` the directory to run it in. `command: null` clears this plugin's entry for the terminal. A later report replaces the previous one; with several plugins on one terminal the most recent report is restored.
+- kTerm accepts a report only when the plugin has the `resume` capability, `command[0]` is listed in the manifest's `resume` and is a plain word (letters, digits and `._/+-`), every element is a string without control characters or backslashes, and `cwd` is an absolute path. It checks the same again, plus that `cwd` is an existing directory, before running anything at launch. A tab that fails, or whose plugin is disabled, is skipped.
+- At launch each restored terminal starts the user's shell in `cwd` and types the command followed by Enter once the shell prints its first output (or after 1 s if it prints nothing). `command[0]` is typed as is, so shell aliases apply; the other arguments are shell-quoted.
+- A restored entry is kept until the plugin reports the terminal again; if it has not within 2 minutes of the launch (e.g. the resume failed), it is dropped.
+- An entry is forgotten when the user ends the session (the plugin reports `command: null`) or closes the tab. While its plugin is disabled or removed it is left out of the saved state. Quitting kTerm or restarting a plugin never forgets it, so report `resume` again only when the session changes (for Claude, on `SessionStart`).
+- The layout and the tabs' own names (not titles set by programs) are saved to `session.json` in `KTERM_DATA_DIR` whenever they change, so a crash restores the same as a quit. A saved session is restored once per kTerm launch. Set `"restoreSessions": false` in `config.json` to turn saving and restoring off and delete `session.json` (read at launch). A `session.json` from a newer kTerm version is left untouched.
 
 ### Cards
 
@@ -272,7 +291,8 @@ The bridge follows these rules, so users get the same experience for every agent
    - installed but not wired to kTerm → global `status` `⚠ <agent> not connected · run: kterm <id> setup`, keep running;
    - wired → keep running (exiting races with commands that arrive meanwhile; a lost setup command would be reported as sent).
 3. **Setup** (a `setup` command, run as `kterm <id> setup`): change the agent's config only when the user runs it. Back the original file up once, write through symlinks, add only missing entries, keep it idempotent, and report the result with `notice`. Never replace something the user set up (e.g. another status line) without a separate `setup-replace` command; add the rest anyway and say what was kept.
-4. **README**: the topics it provides, the setup command, and the exact entries it writes so users can add them by hand.
+4. **Resume**: report `resume` for each terminal whose agent session can be resumed, with the agent's own session id, and clear it when the user ends the session. Declare the executable in the manifest `resume` field.
+5. **README**: the topics it provides, the setup command, and the exact entries it writes so users can add them by hand.
 
 ### Testing and contributing
 

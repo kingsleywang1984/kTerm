@@ -33,7 +33,12 @@ export type StartupConfig = {
   assistant: string | null;
 };
 
+export type SavedTab = { plugin: string; cwd: string; command: string[]; title: string | null };
+export type SavedSession = { version: number; workspaces: { name: string | null; tabs: SavedTab[] }[] };
+
 export const startupConfig = () => invoke<StartupConfig>("startup_config");
+export const takeSession = () => invoke<SavedSession | null>("take_session");
+export const saveSession = (snapshot: SavedSession) => invoke<void>("save_session", { snapshot });
 export const startPlugins = () => invoke<string[]>("start_plugins");
 export const pluginCommand = (id: string, name: string) => invoke<void>("plugin_command", { id, name });
 export const pluginSend = (id: string, message: unknown) => invoke<boolean>("plugin_send", { id, message });

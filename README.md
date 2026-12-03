@@ -47,6 +47,10 @@ kterm plugins disable voice
 
 To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
+## Session restore
+
+Claude Code sessions are resumed automatically after kTerm restarts (macOS and Linux): each returns in its workspace, tab and directory with `claude --resume`. Plain shells are not restored. A session you end (`/exit`) or whose tab you close is forgotten; quitting kTerm never forgets it. Set `"restoreSessions": false` in `config.json` to turn it off. It needs the `claude` plugin enabled (`kterm plugins enable claude`); if you set up Claude before this feature existed, run `kterm claude setup` once to add the `SessionStart` hook.
+
 ## Shortcuts
 
 Press `⌘/` in kTerm (or run `kterm shortcuts`) to see every global shortcut, including plugin shortcuts and your changes (keys that only work inside the diff view, like `]` / `[`, are listed in the table below). The table below lists the macOS defaults; other platforms follow Linux terminal conventions (`Ctrl+Shift+T`, `Ctrl+PageUp`/`PageDown`, `Alt+1`–`9`, …), see `app/src-tauri/src/shortcuts.rs`.
