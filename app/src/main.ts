@@ -12,10 +12,12 @@ import {
   pluginFocus,
   pluginSend,
   publish,
+  saveSession,
   startPlugins,
   startupConfig,
+  takeSession,
 } from "./api";
-import type { PluginManifest } from "./api";
+import type { PluginManifest, SavedSession, SavedTab } from "./api";
 import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
 import { CollapsiblePanel } from "./resizer";
@@ -32,8 +34,10 @@ import { exitStatus, insertSpacing, stripControl } from "./plugins";
 import { ShortcutsPanel } from "./shortcuts-panel";
 import { Shortcuts, eventCode } from "./shortcuts";
 import { Workspace, WorkspaceStore, workspaceName } from "./workspaces";
+import { ResumeMap, commandLine, onFirstOutput, snapshot } from "./session";
 
 const LOCATION_POLL_MS = 3000;
+const RESUME_CONFIRM_MS = 120_000;
 
 const store = new WorkspaceStore();
 const terminals = new Map<number, TerminalTab>();
@@ -43,6 +47,7 @@ const sidebar = new Sidebar(document.getElementById("workspaces")!, {
   rename: (id, name) => {
     const ws = store.get(id);
     if (ws) ws.name = name;
+    saveSnapshot();
   },
 });
 const tabBar = new TabBar(document.getElementById("tabbar")!, {
@@ -51,6 +56,7 @@ const tabBar = new TabBar(document.getElementById("tabbar")!, {
     const tab = store.terminal(id);
     if (tab) tab.manualTitle = title;
     render();
+    saveSnapshot();
   },
 });
 const statusBar = new StatusBar(document.getElementById("statusbar")!);
@@ -75,6 +81,9 @@ const cardView = new CardView(container, cardLocation, onCardAction);
 let cardTimer: ReturnType<typeof setTimeout> | undefined;
 let confirmations = 0;
 let assistantId: string | undefined;
+const resume = new ResumeMap();
+const emptySnapshot = JSON.stringify(snapshot([], resume, new Set()));
+let savedSnapshot = emptySnapshot;
 const assistantView = new AssistantView(
   document.getElementById("card")!,
   document.getElementById("statusbar")!,
@@ -86,8 +95,19 @@ function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
 }
 
-function addWorkspace(): Workspace {
+function saveSnapshot(): void {
+  if (resume.empty && savedSnapshot === emptySnapshot) return;
+  const workspaces = store.all().map((ws) => ({ name: ws.name, tabs: ws.tabs.list().map((t) => ({ id: t.id, title: t.manualTitle || undefined })) }));
+  const next = snapshot(workspaces, resume, new Set(pluginManifests.keys()));
+  const json = JSON.stringify(next);
+  if (json === savedSnapshot) return;
+  savedSnapshot = json;
+  saveSession(next).catch(() => {});
+}
+
+function addWorkspace(name?: string): Workspace {
   const ws = store.addWorkspace();
+  ws.name = name;
   sidebar.add(ws);
   store.activate(ws.id);
   return ws;
@@ -97,17 +117,23 @@ async function newWorkspace(cwd?: string): Promise<TerminalTab> {
   return newTerminal(addWorkspace().id, cwd);
 }
 
-async function newTerminal(workspaceId: number, cwd?: string): Promise<TerminalTab> {
+async function newTerminal(workspaceId: number, cwd?: string, saved?: SavedTab): Promise<TerminalTab> {
   const info = store.addTerminal(workspaceId);
   const terminal = new TerminalTab(info.id, container);
   terminal.onTitle = (title) => {
     const ws = store.workspaceOf(info.id);
     if (ws?.tabs.update(info.id, { programTitle: title }) && ws === store.active()) scheduleRender();
   };
+  if (saved) {
+    info.manualTitle = saved.title ?? undefined;
+    resume.restored(info.id, saved);
+  }
   terminal.onInput = renderCards;
   terminals.set(info.id, terminal);
   render();
+  const armFallback = saved ? onFirstOutput(terminal, () => ptyWrite(info.id, `${commandLine(saved.command)}\r`).catch(() => {})) : undefined;
   await terminal.start(cwd);
+  armFallback?.();
   return terminal;
 }
 
@@ -188,6 +214,9 @@ function onPluginMessage(id: string, line: string): void {
     if (typeof message.state === "string") {
       agentStates.set(message.terminal, { agent: String(message.agent ?? id), state: message.state, detail: typeof message.detail === "string" ? message.detail : undefined, plugin: id });
     } else agentStates.delete(message.terminal);
+  } else if (message.type === "resume" && typeof message.terminal === "number" && terminals.has(message.terminal)) {
+    resume.report(id, message.terminal, Array.isArray(message.command) ? { cwd: message.cwd, command: message.command } : null, Date.now());
+    saveSnapshot();
   } else if (message.type === "call" && Number.isInteger(message.id)) onCall(id, message);
   else if (message.type === "card") onCardMessage(id, message);
   else if (message.type === "assistantMessage" && id === assistantId && typeof message.turn === "string") {
@@ -359,6 +388,7 @@ async function loadConfig(): Promise<string[]> {
     badges.forgetPlugin(id);
     closeCards(cards.forgetPlugin(id));
   }
+  saveSnapshot();
   renderStatus();
   renderBadges();
   return [...config.errors, ...config.shortcuts.notices];
@@ -410,7 +440,9 @@ function closeTerminal(id: number): void {
   badges.forgetTerminal(id);
   agentStates.delete(id);
   closeCards(cards.forgetTerminal(id));
+  resume.forgetTerminal(id);
   store.removeTerminal(id);
+  saveSnapshot();
   if (!store.get(ws.id)) sidebar.remove(ws.id);
   if (store.all().length === 0) newWorkspace();
   else render();
@@ -495,7 +527,10 @@ async function refreshLocation(tab: TabInfo): Promise<boolean> {
 async function pollLocations(): Promise<void> {
   let changed = false;
   if (!document.hidden) for (const tab of store.terminals()) changed = (await refreshLocation(tab)) || changed;
-  if (changed) render();
+  if (changed) {
+    render();
+    saveSnapshot();
+  }
   setTimeout(pollLocations, LOCATION_POLL_MS);
 }
 
@@ -625,7 +660,22 @@ homeDir()
     render();
   })
   .catch(() => {});
-Promise.all([ptyKillAll().catch(() => {}), stressMode()]).then(async ([, on]) => {
+function restoreSession(session: SavedSession): void {
+  const restored = session.workspaces.map((saved) => {
+    const ws = addWorkspace(saved.name ?? undefined);
+    saved.tabs.forEach((tab) => newTerminal(ws.id, tab.cwd, tab));
+    return ws;
+  });
+  activateWorkspace(restored[0].id);
+  saveSnapshot();
+  setTimeout(() => {
+    resume.dropUnconfirmed();
+    saveSnapshot();
+  }, RESUME_CONFIRM_MS);
+}
+
+Promise.all([ptyKillAll().catch(() => {}), stressMode(), takeSession().catch(() => null)]).then(async ([, on, session]) => {
+  if (!on && session) return restoreSession(session);
   if (!on) return void newWorkspace();
   addWorkspace();
   const { stress } = await import("./stress");
