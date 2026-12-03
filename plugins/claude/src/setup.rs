@@ -2,7 +2,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const STATUS_TOPIC: &str = "claude.statusline";
-const HOOKS: [(&str, &str, bool); 5] = [
+const HOOKS: [(&str, &str, bool); 6] = [
+    ("SessionStart", "claude.sessionStart", true),
     ("SessionEnd", "claude.sessionEnd", true),
     ("Stop", "claude.stop", false),
     ("Notification", "claude.notification", true),
@@ -140,6 +141,21 @@ mod tests {
         assert_eq!(state(&dir), State::Connected);
         std::fs::write(dir.join("settings.json"), wired(&command(STATUS_TOPIC, true)).to_string()).unwrap();
         assert_eq!(state(&dir), State::Connected);
+    }
+
+    #[test]
+    fn setup_adds_only_a_missing_session_start_hook() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut old = wired(&command(STATUS_TOPIC, true));
+        old["hooks"].as_object_mut().unwrap().remove("SessionStart");
+        std::fs::write(root.path().join("settings.json"), old.to_string()).unwrap();
+        assert_eq!(state(root.path()), State::NotConnected);
+        setup(root.path(), false).unwrap();
+        let new: Value = serde_json::from_str(&std::fs::read_to_string(root.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(state(root.path()), State::Connected);
+        old["hooks"]["SessionStart"] = new["hooks"]["SessionStart"].clone();
+        assert_eq!(new, old);
+        assert!(has_hook(&new, "SessionStart", "claude.sessionStart"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control"];
+const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control", "resume"];
 const RESERVED_TOPIC_PREFIXES: [&str; 2] = ["agent.", "card."];
 const RESERVED_IDS: &[&str] = &["plugins", "shortcuts", "reload", "send", "help", "completions", "complete", "commands"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -48,6 +48,8 @@ pub struct Manifest {
     pub requires: Vec<String>,
     #[serde(default)]
     pub commands: Vec<PluginCommand>,
+    #[serde(default)]
+    pub resume: Vec<String>,
     #[serde(skip)]
     pub settings: serde_json::Map<String, serde_json::Value>,
 }
@@ -93,12 +95,24 @@ pub struct Event {
     pub data: Box<serde_json::value::RawValue>,
 }
 
-#[derive(Debug, Deserialize, Default)]
+#[derive(Debug, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub plugins: HashMap<String, PluginConfig>,
     #[serde(default, deserialize_with = "shortcut_values")]
     pub shortcuts: BTreeMap<String, String>,
+    #[serde(default = "enabled_by_default", rename = "restoreSessions")]
+    pub restore_sessions: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { plugins: HashMap::new(), shortcuts: BTreeMap::new(), restore_sessions: enabled_by_default() }
+    }
 }
 
 fn shortcut_values<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error> {
@@ -291,9 +305,25 @@ pub fn allowed(manifest: &Manifest, message: &serde_json::Value) -> bool {
         "log" => false,
         "assistantMessage" => manifest.has_capability("assistant"),
         "call" => action.as_deref().and_then(required_capability).is_some_and(|c| manifest.has_capability(c)),
+        "resume" => resume_allowed(manifest, message),
         kind if CAPABILITIES.contains(&kind) => manifest.has_capability(kind),
         _ => true,
     }
+}
+
+fn resume_allowed(manifest: &Manifest, message: &serde_json::Value) -> bool {
+    match &message["command"] {
+        serde_json::Value::Null => manifest.has_capability("resume"),
+        command => Vec::<String>::deserialize(command).is_ok_and(|command| message["cwd"].as_str().is_some_and(|cwd| valid_resume(manifest, Path::new(cwd), &command))),
+    }
+}
+
+pub fn valid_resume(manifest: &Manifest, cwd: &Path, command: &[String]) -> bool {
+    let plain = |program: &String| !program.is_empty() && program.chars().all(|c| c.is_ascii_alphanumeric() || "._/+-".contains(c));
+    manifest.has_capability("resume")
+        && cwd.is_absolute()
+        && command.first().is_some_and(|program| plain(program) && manifest.resume.contains(program))
+        && command.iter().all(|arg| !arg.chars().any(|c| c.is_ascii_control() || c == '\\'))
 }
 
 struct Running {
@@ -678,6 +708,8 @@ mod tests {
         assert!(error.is_none());
         assert_eq!(config.shortcuts.get("newTerminal").map(String::as_str), Some("Mod+Shift+N"));
         assert_eq!(config.shortcuts.get("voice.toggle").map(String::as_str), Some(""));
+        std::fs::write(&path, r#"{"restoreSessions":false}"#).unwrap();
+        assert!(!read_config(&path).0.restore_sessions);
     }
 
     #[test]
@@ -739,6 +771,41 @@ mod tests {
         assert!(!allowed(&m, &json(r#"{"type":"call","id":1,"action":"unknown"}"#)));
         let bare = write_plugin(root.path(), "bare", &manifest_json("bare", "bare", &[]));
         assert!(!allowed(&load_manifest(&bare).unwrap(), &json(r#"{"type":"call","id":1,"action":"terminals.list"}"#)));
+    }
+
+    #[test]
+    fn resume_needs_capability_and_allowed_executable() {
+        let root = TempDir::new().unwrap();
+        let mut manifest: serde_json::Value = json(&manifest_json("claude", "claude", &["resume"]));
+        manifest["resume"] = serde_json::json!(["claude"]);
+        let resuming = write_plugin(root.path(), "claude", &manifest.to_string());
+        let m = load_manifest(&resuming).unwrap();
+        assert!(allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":["claude","--resume","x"]}"#)));
+        assert!(allowed(&m, &json(r#"{"type":"resume","terminal":7,"command":null}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":["sh","-c","x"]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":[]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":[1]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":["claude",2]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":["claude","--resume","x\nrm -rf ~"]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":["claude","x\u007f"]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"/tmp","command":["claude","a\\'b"]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"cwd":"tmp","command":["claude"]}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"resume","terminal":7,"command":["claude"]}"#)));
+        let bare = write_plugin(root.path(), "bare", &manifest_json("bare", "bare", &[]));
+        assert!(!allowed(&load_manifest(&bare).unwrap(), &json(r#"{"type":"resume","terminal":7,"command":null}"#)));
+    }
+
+    #[test]
+    fn valid_resume_needs_plain_allowed_program_clean_args_and_absolute_cwd() {
+        let mut manifest: Manifest = serde_json::from_value(serde_json::json!({ "id": "a", "name": "a", "command": "x", "capabilities": ["resume"], "resume": ["claude", "my agent"] })).unwrap();
+        let command = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert!(valid_resume(&manifest, Path::new("/tmp"), &command(&["claude", "--resume", "it's x"])));
+        assert!(!valid_resume(&manifest, Path::new("/tmp"), &command(&["my agent"])));
+        assert!(!valid_resume(&manifest, Path::new("tmp"), &command(&["claude"])));
+        assert!(!valid_resume(&manifest, Path::new("/tmp"), &command(&["claude", "a\\b"])));
+        assert!(!valid_resume(&manifest, Path::new("/tmp"), &command(&["sh"])));
+        manifest.capabilities.clear();
+        assert!(!valid_resume(&manifest, Path::new("/tmp"), &command(&["claude"])));
     }
 
     #[test]
