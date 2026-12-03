@@ -8,6 +8,7 @@ kTerm keeps its core small (terminals, workspaces, diff review, worktrees). Opti
 | [`claude`](../plugins/claude) | Connects Claude Code to kTerm for the Claude plugins | agent bridge: startup check, setup, hook topics |
 | [`claude-usage`](../plugins/claude-usage) | Claude Code context and 5-hour/weekly usage in the status bar | events from terminals, per-terminal items, `requires` |
 | [`claude-attention`](../plugins/claude-attention) | Marks tabs whose Claude session waits for you | badges |
+| [`manager`](../plugins/manager) | An ACP agent that watches your terminals and tells you when one needs you | cards, assistant, terminal calls, config, log |
 
 ## Using plugins
 
@@ -87,11 +88,12 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
 | `shortcuts` | `key` (see below) and the `command` name sent to the plugin when it is pressed. |
-| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`. |
+| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `card`, `assistant`, `terminals.read`, `terminals.control`. |
 | `commands` | Commands users run as `kterm <id> <name>`, optional: `[{ "name", "description" }]`. Each is delivered as an `event` on topic `<id>.<name>` (terminal `0`, data `{}`); no need to list them in `events`. Ids that clash with built-in commands are rejected. |
 | `requires` | Ids of plugins this one needs, optional. `kterm plugins enable` enables them too; `disable` refuses while they are needed; a missing requirement is reported in the status bar. |
 | `startup` | Start the plugin once at kTerm launch with a `startup` message, optional. Use it for checks. |
 | `events` | Topics the plugin subscribes to, optional (see [Events from terminals](#events-from-terminals)). Letters, digits, `.`, `-`, `_`. |
+| `log` | Subscribed topics whose payload is written to the [event log](#event-log), optional. Without it only the topic and terminal are logged. |
 
 #### Shortcut keys
 
@@ -113,6 +115,9 @@ kTerm → plugin (stdin):
 {"type":"focus","focused":false}
 {"type":"event","topic":"claude.statusline","terminal":7,"data":{}}
 {"type":"terminalClosed","terminal":7}
+{"type":"result","id":1,"ok":true,"value":[],"outcome":"allowed"}
+{"type":"cardAction","id":"c1","action":"focus"}
+{"type":"userMessage","text":"what is everyone doing?"}
 ```
 
 - `command`: a shortcut was pressed. If the plugin was not running, it is started first.
@@ -120,6 +125,9 @@ kTerm → plugin (stdin):
 - `focus`: the kTerm window gained or lost focus. Sent to running plugins.
 - `event`: a program in terminal `terminal` sent JSON `data` on a topic listed in `events`. If the plugin was not running, it is started first.
 - `terminalClosed`: terminal `terminal` was closed. Sent to running plugins; forget anything kept for it.
+- `result`: the answer to a `call` (see [Calls](#calls)).
+- `cardAction`: the user pressed an action on the plugin's [card](#cards).
+- `userMessage`: the user sent text to the [assistant](#assistant) (only for the plugin that holds it).
 - stdin closed (EOF): kTerm is quitting. Exit promptly; kTerm kills plugins that are still running after 2 seconds.
 
 Plugin → kTerm (stdout):
@@ -130,6 +138,11 @@ Plugin → kTerm (stdout):
 {"type":"notice","text":"Claude: Claude Code not found"}
 {"type":"insertText","text":"please review this PR"}
 {"type":"badge","terminal":7,"state":"waiting"}
+{"type":"agentState","terminal":7,"agent":"claude","state":"waiting","detail":"Claude needs your permission to use Bash"}
+{"type":"call","id":1,"action":"terminals.output","args":{"terminal":7,"lines":50}}
+{"type":"card","id":"c1","terminal":7,"title":"api: Claude wants to run rm -rf build","detail":"…","actions":[{"id":"focus","label":"Go to terminal"}]}
+{"type":"assistantMessage","turn":"3","text":"Two are busy.","done":false}
+{"type":"log","entry":{"kind":"turn","role":"user","text":"…"}}
 ```
 
 - `status` (needs `status`): replaces this plugin's status in the status bar. An empty `text` or `items` clears it.
@@ -138,6 +151,12 @@ Plugin → kTerm (stdout):
 - `notice` (needs `notice`): a message shown briefly, for one-off problems or results.
 - `badge` (needs `badge`): a coloured dot on terminal `terminal`'s tab and its workspace: `done` (blue) or `waiting` (amber, more urgent); `null` clears it. Dots are not shown for the terminal the user is looking at; viewing a terminal clears its `done` dots, `waiting` stays until the plugin clears it. Each plugin has one badge per terminal; dots go when the terminal closes or the plugin exits.
 - `insertText` (needs `insertText`): typed into the active terminal as keyboard input. Control characters (including newlines and escape sequences) are removed, so a plugin can never press Enter. Consecutive inserts into the same terminal are separated by one space unless the user typed in between.
+
+- `agentState` (needs `agentState`): the state of a coding agent in terminal `terminal`: `state` is `busy`, `idle`, `waiting` or `null` (cleared); `agent` names the tool and `detail` is optional text. kTerm keeps the latest per terminal, publishes it as the `agent.state` event (`{agent, state, detail, plugin}`) and drops it when the terminal closes or the plugin exits; on exit it also publishes `agent.state` with `state: null` for each of the plugin's terminals. Report it only when it changes.
+- `call` (needs the capability of its action): see [Calls](#calls).
+- `card` (needs `card`): see [Cards](#cards).
+- `assistantMessage` (needs `assistant`) and `userMessage`: see [Assistant](#assistant).
+- `log` (needs `assistant`): `entry`, a JSON object, is appended to the [event log](#event-log). It is never forwarded to the window.
 
 Unknown message types and fields are ignored on both sides, so new ones can be added without breaking existing plugins. Messages for undeclared capabilities are dropped. Write diagnostics to stderr, not stdout.
 
@@ -155,9 +174,82 @@ Topics are shared: one registration feeds every plugin that subscribes. Name too
 
 A program started inside tmux, screen or ssh keeps the environment of the terminal where that session began, so its events may reach the wrong terminal. Events are not available on Windows yet.
 
+Topics starting with `agent.` or `card.` are reserved for kTerm: a program or plugin cannot send them through `KTERM_SEND`.
+
+### Calls
+
+A plugin with `terminals.read` or `terminals.control` can ask kTerm about its terminals. kTerm answers each `call` with a `result` carrying the same `id`:
+
+```json
+{"type":"call","id":1,"action":"terminals.list","args":{}}
+{"type":"result","id":1,"ok":true,"value":[{"terminal":7,"workspace":1,"workspaceName":"api","title":"zsh","cwd":"/work/api","branch":"main","active":true,"looking":false,"agent":"claude","state":"waiting","detail":"…"}],"outcome":"allowed"}
+{"type":"result","id":2,"ok":false,"error":"cancelled by user","outcome":"cancelled"}
+```
+
+| Action | Needs | Args | Value |
+|---|---|---|---|
+| `terminals.list` | `terminals.read` | none | every terminal with its workspace, title, cwd, branch, agent state, `active` and `looking` (it is active and the window is focused) |
+| `terminals.output` | `terminals.read` | `terminal`, `lines` (default 50, at most 200) | the last lines of the terminal's screen and scrollback as plain text |
+| `terminals.focus` | `terminals.control` | `terminal` | switches to the terminal |
+| `terminals.open` | `terminals.control` | `cwd` (absolute path, optional), `workspace` (optional) | the new terminal's id |
+
+`terminals.focus` and `terminals.open` fail with `user is typing` while the user typed in a terminal in the last few seconds, while a text field (such as the `⌘K` bar) has focus, or while a diff view or the git panel is open.
+
+Calls for an undeclared capability or an unknown action are dropped without a `result`.
+
+Each action has a permission level, `allow` (run it), `ask` (show a confirmation card with the action and its normalized arguments, then run it if the user confirms) or `deny`. All four default to `allow`. Override them in the plugin's entry in `config.json`:
+
+```json
+{ "plugins": { "manager": { "enabled": true, "permissions": { "terminals.output": "ask", "terminals.open": "deny" } } } }
+```
+
+Confirmation cards are shown even while the window is unfocused or the user is typing, and wait until answered. A plugin can have one pending confirmation; another `ask` call meanwhile is denied. `outcome` is `allowed`, `confirmed`, `cancelled`, `denied` or `error`.
+
+### Cards
+
+A card tells the user something and offers actions. Core owns what it looks like and what the actions do.
+
+```json
+{"type":"card","id":"c1","terminal":7,"kind":"waiting","title":"api: Claude wants to run rm -rf build","detail":"…","actions":[{"id":"focus","label":"Go to terminal"}]}
+{"type":"card","id":"c1","close":true}
+```
+
+- `id` and `title` are required; `terminal`, `kind` and `detail` are optional. `id` is yours to choose; sending an `id` that is still queued is ignored.
+- Actions: `focus` (switch to `terminal`, only valid with one) and `dismiss`. `label` is optional. A Dismiss action is always added. Core executes the action, closes the card and sends `{"type":"cardAction","id":"c1","action":"focus"}`.
+- `close` removes the card (also when it is only queued). Cards also go when their terminal closes or the plugin exits.
+- `kind` picks the card's colour and label: `waiting` (amber, "Needs you"), `done` (blue, "Done") or `info` (purple, "Info", the default; unknown values become `info`). Confirmation cards are red ("Confirmation").
+- Cards stack on the right of the terminal area, confirmations first, then oldest at the top, as many as fit the height; the rest wait behind a "+N more" line and move up when a card closes. A new card, including one waiting behind "+N more", waits while the window is unfocused or the user typed in a terminal in the last few seconds; cards already on screen stay. Cards for the terminal the user is looking at are hidden until they look elsewhere.
+
+kTerm publishes every card's lifecycle as events (reserved topics), so a plugin can deliver cards elsewhere (system notification, phone push, voice) by subscribing in `events`:
+
+| Topic | Data |
+|---|---|
+| `card.open` | `{id, plugin, terminal, title, detail, actions, shown}`, once when queued; `actions` are in display order, the main one with `primary: true`; `shown` says whether it is already on screen |
+| `card.close` | `{id, plugin, terminal, title, outcome}`; `outcome` is `focus`, `dismiss`, `closed` (by the plugin, its exit or stop), `terminalClosed`, `confirmed` or `cancelled` |
+
+Confirmation cards from [Calls](#calls) are published the same way, with `plugin` set to the asking plugin and actions `cancelled` and `confirmed`.
+
+### Assistant
+
+A plugin with `assistant` is the user's conversation partner. Only one enabled plugin may hold it (the first in discovery order; others are reported in the status bar). `⌘K` (`Ctrl+Shift+K` elsewhere; the `askAssistant` shortcut) opens an input bar above the status bar and a transcript drawer, closed by default, opens from it and when the user sends a message. The plugin's `status` shows its presence. Without a holder, `⌘K` does nothing.
+
+- The user's text arrives as `{"type":"userMessage","text":"…"}`.
+- The plugin streams its reply as `{"type":"assistantMessage","turn":"3","text":"…","done":false}`: chunks of the same `turn` join into one message, `done: true` ends it. Plain text, backtick spans shown as code.
+
+### Event log
+
+kTerm appends one JSON line per entry to `<kTerm data dir>/log/events-YYYY-MM-DD.jsonl` (UTC days) and at startup deletes those not modified in the last 30 days. Every line has `ts` (ms) and `kind`:
+
+- `event`: a published event, with `topic` and `terminal`, and `data` only for topics listed in a subscribing plugin's manifest `log`.
+- `call`, `card`: allowed `call` lines (with their `id`) and their `result` outcomes (paired by `id`), card opens and closes (id, plugin, title, outcome). Agent state changes appear as `event` entries with topic `agent.state`.
+- Anything else a plugin with `assistant` sends in `log` (the manager logs its conversation turns).
+
+Terminal output is never logged, and neither are card details or the user's keystrokes. `call` entries contain their arguments.
+
 ### Environment
 
 - `KTERM_DATA_DIR` (set for plugins): kTerm's data directory (on macOS `~/Library/Application Support/kterm`). Keep plugin files in a subfolder named after your plugin id (the bundled voice plugin keeps its older `models/` folder so existing downloads are reused). Use it instead of hard-coding platform paths.
+- `KTERM_PLUGIN_CONFIG` (set for plugins): the plugin's entry in `config.json` as one JSON object, without `enabled` (`{}` if there is none). This is how users pass settings, such as the manager's `command`; kTerm does not interpret them except `permissions` (see [Calls](#calls)). Changing them and running `kterm reload` restarts the plugin; like an exit, this closes its cards and clears its badges, statuses and agent states.
 - `KTERM_TERMINAL_ID`, `KTERM_SEND` (set for shells): see above.
 
 ### Lifecycle and exit
@@ -169,7 +261,7 @@ A program started inside tmux, screen or ssh keeps the environment of the termin
 
 Connecting a coding agent (Claude Code, Codex, …) is split in two, so each agent event reaches kTerm exactly once however many plugins use it:
 
-- **One bridge plugin per agent** (id = the agent, e.g. [`claude`](../plugins/claude)) owns the agent's configuration. It registers the agent's hooks / notify / status line once, each forwarding to a topic `<agent>.<event>` with `"${KTERM_SEND:-true}" <agent>.<event>` (quoted: the path may contain spaces). Register lifecycle events, and per-tool hooks only when a plugin needs them (Claude's bridge registers `PostToolUse` so an answered permission clears; frequent hooks that only signal "it happened" should drop their payload with `</dev/null`).
+- **One bridge plugin per agent** (id = the agent, e.g. [`claude`](../plugins/claude)) owns the agent's configuration and reports the agent's state per terminal with `agentState`, so plugins such as the manager can work for any agent. It registers the agent's hooks / notify / status line once, each forwarding to a topic `<agent>.<event>` with `"${KTERM_SEND:-true}" <agent>.<event>` (quoted: the path may contain spaces). Register lifecycle events, and per-tool hooks only when a plugin needs them (Claude's bridge registers `PostToolUse` so an answered permission clears; frequent hooks that only signal "it happened" should drop their payload with `</dev/null`).
 - **Feature plugins** ([`claude-usage`](../plugins/claude-usage), [`claude-attention`](../plugins/claude-attention)) never change the agent's config (reading it for a hint is fine): they subscribe to the bridge's topics and `"requires": ["<agent>"]`. Adding a feature needs no new hooks if the topic exists; if it needs a new event, add it to the bridge.
 
 The bridge follows these rules, so users get the same experience for every agent:

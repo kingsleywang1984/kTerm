@@ -6,7 +6,8 @@
   "command": "kterm-claude",
   "args": [],
   "shortcuts": [],
-  "capabilities": ["status", "notice"],
+  "capabilities": ["status", "notice", "agentState"],
+  "events": ["claude.stop", "claude.notification", "claude.userPromptSubmit", "claude.postToolUse", "claude.sessionEnd"],
   "startup": true,
   "commands": [
     { "name": "setup", "description": "Connect Claude Code to kTerm (keeps your own status line)" },

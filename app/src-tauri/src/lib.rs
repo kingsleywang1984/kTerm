@@ -1,4 +1,5 @@
 mod diff;
+mod event_log;
 mod platform;
 mod plugins;
 mod shortcuts;
@@ -7,8 +8,10 @@ mod pty;
 
 use portable_pty::CommandBuilder;
 use diff::DiffTarget;
+use event_log::EventLog;
 use pty::PtyManager;
 use plugins::PluginHost;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard};
@@ -47,6 +50,7 @@ fn pty_spawn(
     id: u32,
     cols: u16,
     rows: u16,
+    cwd: Option<String>,
     on_data: Channel<InvokeResponseBody>,
     app: AppHandle,
     ptys: State<PtyManager>,
@@ -54,9 +58,13 @@ fn pty_spawn(
 ) -> Result<(), String> {
     let mut env = vec![("KTERM_TERMINAL_ID", OsString::from(id.to_string()))];
     env.extend(events.env.iter().cloned());
+    let mut cmd = shell_command(std::env::var_os("LANG"), &env);
+    if let Some(dir) = cwd.map(PathBuf::from).filter(|d| d.is_absolute() && d.is_dir()) {
+        cmd.cwd(dir);
+    }
     ptys.spawn(
         id,
-        shell_command(std::env::var_os("LANG"), &env),
+        cmd,
         cols,
         rows,
         move |bytes| {
@@ -131,15 +139,18 @@ struct Snapshot {
     found: Vec<plugins::Found>,
     errors: Vec<String>,
     shortcuts: shortcuts::Resolved,
+    assistant: Option<String>,
 }
 
 impl Snapshot {
     fn load(search: &[(PathBuf, bool)], config: &plugins::Config) -> Self {
         let (found, mut errors) = plugins::discover(search, config);
         errors.extend(requirement_errors(&found));
+        let (assistant, assistant_errors) = assistant_holder(&found);
+        errors.extend(assistant_errors);
         let active: Vec<&plugins::Manifest> = found.iter().filter_map(plugins::Found::active).collect();
         let shortcuts = shortcuts::resolve(shortcuts::Platform::current(), &active, &config.shortcuts);
-        Self { found, errors, shortcuts }
+        Self { found, errors, shortcuts, assistant }
     }
 
     fn active(&self) -> Vec<(plugins::Manifest, PathBuf)> {
@@ -185,13 +196,14 @@ fn reload(app: &AppHandle) -> Result<(Vec<String>, Vec<String>), String> {
     let mut current = kterm.snapshot.write().unwrap_or_else(PoisonError::into_inner);
     let new = fresh.active();
     let old = current.active();
-    for (manifest, _) in old.iter().filter(|plugin| !new.contains(plugin)) {
-        host.stop(&manifest.id);
-    }
+    let stopped: Vec<String> = old.into_iter().filter(|plugin| !new.contains(plugin)).map(|(m, _)| m.id).filter(|id| host.stop(id)).collect();
     let all: Vec<String> = fresh.errors.iter().chain(&fresh.shortcuts.notices).cloned().collect();
     let shown: Vec<String> = current.errors.iter().chain(&current.shortcuts.notices).cloned().collect();
     *current = fresh;
     drop(current);
+    for id in stopped {
+        let _ = app.emit("plugin-exit", PluginExit { id, code: 0 });
+    }
     let fresh_notices: Vec<String> = all.iter().filter(|n| !shown.contains(n)).cloned().collect();
     let _ = app.emit("config-changed", &fresh_notices);
     Ok((all, fresh_notices))
@@ -205,6 +217,21 @@ struct StartupConfig {
     shortcuts: shortcuts::Resolved,
     config_path: String,
     cli: bool,
+    permissions: BTreeMap<String, BTreeMap<&'static str, &'static str>>,
+    assistant: Option<String>,
+}
+
+const DEFAULT_PERMISSIONS: [(&str, &str); 4] = [("terminals.list", "allow"), ("terminals.output", "allow"), ("terminals.focus", "allow"), ("terminals.open", "allow")];
+
+fn plugin_permissions(settings: &serde_json::Map<String, serde_json::Value>) -> BTreeMap<&'static str, &'static str> {
+    let overrides = settings.get("permissions");
+    DEFAULT_PERMISSIONS
+        .into_iter()
+        .map(|(action, default)| {
+            let level = overrides.and_then(|o| o.get(action)).and_then(|v| v.as_str());
+            (action, ["allow", "ask", "deny"].into_iter().find(|l| Some(*l) == level).unwrap_or(default))
+        })
+        .collect()
 }
 
 #[derive(Clone, Serialize)]
@@ -222,13 +249,25 @@ struct PluginExit {
 #[tauri::command]
 fn startup_config(kterm: State<Kterm>, events: State<EventChannel>) -> StartupConfig {
     let snapshot = kterm.snapshot();
+    let active: Vec<plugins::Manifest> = snapshot.found.iter().filter_map(plugins::Found::active).cloned().collect();
     StartupConfig {
-        plugins: snapshot.found.iter().filter_map(plugins::Found::active).cloned().collect(),
+        permissions: active.iter().map(|m| (m.id.clone(), plugin_permissions(&m.settings))).collect(),
+        plugins: active,
         errors: snapshot.errors.clone(),
         shortcuts: snapshot.shortcuts.clone(),
         config_path: kterm.config_path.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         cli: events.cli,
+        assistant: snapshot.assistant.clone(),
     }
+}
+
+fn agent_state_event(plugin: &str, message: &serde_json::Value) -> Option<plugins::Event> {
+    if message["type"] != "agentState" {
+        return None;
+    }
+    let terminal = u32::try_from(message["terminal"].as_u64()?).ok()?;
+    let data = serde_json::json!({ "agent": message["agent"], "state": message["state"], "detail": message["detail"], "plugin": plugin });
+    Some(plugins::Event { topic: "agent.state".into(), terminal, data: serde_json::value::to_raw_value(&data).ok()? })
 }
 
 fn plugin_callbacks(app: &AppHandle, manifest: &plugins::Manifest) -> (impl Fn(String) + Send + 'static, impl FnOnce(i32) + Send + 'static) {
@@ -236,7 +275,16 @@ fn plugin_callbacks(app: &AppHandle, manifest: &plugins::Manifest) -> (impl Fn(S
     let (line_id, exit_id) = (manifest.id.clone(), manifest.id.clone());
     (
         move |line: String| {
-            if plugins::allowed(&filter, &line) {
+            let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else { return };
+            if let Some(log) = lines.try_state::<EventLog>() {
+                if let Some(entry) = event_log::plugin_entry(&filter, &message) {
+                    log.append(entry);
+                }
+            }
+            if plugins::allowed(&filter, &message) {
+                if let Some(event) = agent_state_event(&line_id, &message) {
+                    publish_event(&lines, &event);
+                }
                 let _ = lines.emit("plugin-message", PluginMessage { id: line_id.clone(), line });
             }
         },
@@ -424,6 +472,16 @@ fn requirement_errors(found: &[plugins::Found]) -> Vec<String> {
         .collect()
 }
 
+fn assistant_holder(found: &[plugins::Found]) -> (Option<String>, Vec<String>) {
+    let mut holders = found.iter().filter_map(plugins::Found::active).filter(|m| m.has_capability("assistant"));
+    let first = holders.next().map(|m| m.id.clone());
+    let errors = match &first {
+        Some(holder) => holders.map(|m| format!("{}: only one plugin may provide the assistant ({holder} already does)", m.id)).collect(),
+        None => vec![],
+    };
+    (first, errors)
+}
+
 fn set_plugin(app: &AppHandle, id: &str, enabled: bool) -> (i32, String) {
     let kterm = app.state::<Kterm>();
     let Some(path) = kterm.config_path.as_deref() else { return (1, "kterm: cannot locate the config file".into()) };
@@ -535,6 +593,48 @@ fn run_command(app: &AppHandle, args: &[&str]) -> (i32, String) {
     }
 }
 
+fn publish_event(app: &AppHandle, event: &plugins::Event) {
+    let (host, kterm) = (app.state::<PluginHost>(), app.state::<Kterm>());
+    let snapshot = kterm.snapshot();
+    let subscribers: Vec<_> = snapshot.found.iter().filter_map(|f| f.active().map(|m| (f, m))).filter(|(_, m)| m.subscribes(&event.topic)).collect();
+    if let Some(log) = app.try_state::<EventLog>().filter(|_| !event.topic.starts_with("card.")) {
+        let mut entry = serde_json::json!({ "kind": "event", "topic": event.topic, "terminal": event.terminal });
+        if subscribers.iter().any(|(_, m)| m.log.contains(&event.topic)) {
+            entry["data"] = serde_json::from_str(event.data.get()).unwrap_or_default();
+        }
+        log.append(entry);
+    }
+    for (plugin, manifest) in subscribers {
+        let (on_line, on_exit) = plugin_callbacks(app, manifest);
+        let _ = host.deliver(manifest, &plugin.dir, event, on_line, on_exit);
+    }
+}
+
+fn window_may_publish(topic: &str, data: &serde_json::Value) -> bool {
+    topic.starts_with("card.") || (topic == "agent.state" && data.get("state").is_some_and(serde_json::Value::is_null))
+}
+
+#[tauri::command]
+fn publish(topic: String, data: serde_json::Value, terminal: u32, app: AppHandle) -> Result<(), String> {
+    if !window_may_publish(&topic, &data) {
+        return Err("only card. topics and cleared agent.state can be published".into());
+    }
+    if let (Some(log), "card.open" | "card.close") = (app.try_state::<EventLog>(), topic.as_str()) {
+        log.append(event_log::card_entry(&topic, terminal, &data));
+    }
+    let data = serde_json::value::to_raw_value(&data).map_err(|e| e.to_string())?;
+    publish_event(&app, &plugins::Event { topic, terminal, data });
+    Ok(())
+}
+
+#[tauri::command]
+fn plugin_send(id: String, message: serde_json::Value, app: AppHandle, host: State<PluginHost>) -> bool {
+    if let (Some(log), Some(entry)) = (app.try_state::<EventLog>(), event_log::result_entry(&id, &message)) {
+        log.append(entry);
+    }
+    host.send(&id, &message)
+}
+
 fn start_event_channel(app: &AppHandle) -> EventChannel {
     let socket = std::env::temp_dir().join(format!("kterm-{}.sock", std::process::id()));
     let handle = app.clone();
@@ -546,14 +646,7 @@ fn start_event_channel(app: &AppHandle) -> EventChannel {
             }
             plugins::Message::Event(event) => event,
         };
-        let (host, kterm) = (handle.state::<PluginHost>(), handle.state::<Kterm>());
-        let snapshot = kterm.snapshot();
-        for plugin in &snapshot.found {
-            if let Some(manifest) = plugin.active().filter(|m| m.subscribes(&event.topic)) {
-                let (on_line, on_exit) = plugin_callbacks(&handle, manifest);
-                let _ = host.deliver(manifest, &plugin.dir, &event, on_line, on_exit);
-            }
-        }
+        publish_event(&handle, &event);
         None
     });
     let helpers = app
@@ -616,12 +709,18 @@ pub fn run() {
         .manage(PtyManager::default())
         .setup(|app| {
             let home = app.path().home_dir().ok();
-            app.manage(PluginHost::new(home.as_deref().map(platform::data_dir)));
+            let data_dir = home.as_deref().map(platform::data_dir);
+            if let Some(dir) = &data_dir {
+                let log = EventLog::new(dir.join("log"));
+                log.prune();
+                app.manage(log);
+            }
+            app.manage(PluginHost::new(data_dir));
             app.manage(Kterm::new(home, app.path().resource_dir().ok()));
             app.manage(start_event_channel(app.handle()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, startup_config, start_plugins, plugin_command, plugin_focus, stress_mode, mark])
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, startup_config, start_plugins, plugin_command, plugin_send, publish, plugin_focus, stress_mode, mark])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
@@ -656,6 +755,22 @@ mod tests {
             m.requires = requires.iter().map(|r| r.to_string()).collect();
         }
         plugin
+    }
+
+    #[test]
+    fn only_the_first_enabled_assistant_holder_counts() {
+        let holding = |id: &str, enabled: bool| {
+            let mut plugin = found(id, enabled, Ok(id));
+            if let Ok(m) = &mut plugin.manifest {
+                m.capabilities = vec!["assistant".into()];
+            }
+            plugin
+        };
+        let plugins = [found("plain", true, Ok("plain")), holding("off", false), holding("first", true), holding("second", true)];
+        let (holder, errors) = assistant_holder(&plugins);
+        assert_eq!(holder.as_deref(), Some("first"));
+        assert_eq!(errors, ["second: only one plugin may provide the assistant (first already does)"]);
+        assert_eq!(assistant_holder(&plugins[..2]), (None, vec![]));
     }
 
     #[test]
@@ -751,5 +866,32 @@ mod tests {
         let cmd = shell_command(Some("zh_CN.UTF-8".into()), &[("KTERM_TERMINAL_ID", "7".into())]);
         assert_eq!(cmd.get_env("KTERM_TERMINAL_ID").and_then(|v| v.to_str()), Some("7"));
         assert_eq!(cmd.get_env("LANG").and_then(|v| v.to_str()), Some("zh_CN.UTF-8"));
+    }
+
+    #[test]
+    fn permissions_default_and_override() {
+        let settings = serde_json::json!({"permissions": {"terminals.focus": "ask", "terminals.open": "bogus", "terminals.close": "allow"}});
+        let levels = plugin_permissions(settings.as_object().unwrap());
+        assert_eq!(levels.len(), 4);
+        assert_eq!((levels["terminals.list"], levels["terminals.output"]), ("allow", "allow"));
+        assert_eq!((levels["terminals.focus"], levels["terminals.open"]), ("ask", "allow"));
+    }
+
+    #[test]
+    fn the_window_publishes_card_topics_and_cleared_agent_states_only() {
+        assert!(window_may_publish("card.open", &serde_json::json!({"id": "c1"})));
+        assert!(window_may_publish("agent.state", &serde_json::json!({"agent": "claude", "state": null, "plugin": "claude"})));
+        assert!(!window_may_publish("agent.state", &serde_json::json!({"agent": "claude", "state": "busy"})));
+        assert!(!window_may_publish("agent.state", &serde_json::json!({"agent": "claude"})));
+        assert!(!window_may_publish("claude.statusline", &serde_json::json!({})));
+    }
+
+    #[test]
+    fn agent_state_lines_become_agent_state_events() {
+        let event = agent_state_event("claude", &serde_json::json!({"type": "agentState", "terminal": 3, "agent": "claude", "state": "busy"})).unwrap();
+        assert_eq!((event.topic.as_str(), event.terminal), ("agent.state", 3));
+        assert_eq!(event.data.get(), r#"{"agent":"claude","state":"busy","detail":null,"plugin":"claude"}"#);
+        assert!(agent_state_event("claude", &serde_json::json!({"type": "agentState", "agent": "claude", "state": "busy"})).is_none());
+        assert!(agent_state_event("claude", &serde_json::json!({"type": "badge", "terminal": 3})).is_none());
     }
 }

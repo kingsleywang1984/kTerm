@@ -12,6 +12,8 @@ export class TerminalTab {
   private webgl?: WebglAddon;
   onOutput?: (bytes: Uint8Array) => void;
   onTitle?: (title: string) => void;
+  onInput?: () => void;
+  lastInput = 0;
   insertTail = false;
   private pendingAck = 0;
   private ackTimer?: ReturnType<typeof setTimeout>;
@@ -28,7 +30,11 @@ export class TerminalTab {
     });
     this.term.loadAddon(this.fitAddon);
     this.term.open(this.el);
-    const typed = () => (this.insertTail = false);
+    const typed = () => {
+      this.insertTail = false;
+      this.lastInput = Date.now();
+      this.onInput?.();
+    };
     this.el.addEventListener("keydown", typed, true);
     this.el.addEventListener("paste", typed, true);
     this.term.onData((data) => ptyWrite(id, data).catch(() => {}));
@@ -36,8 +42,8 @@ export class TerminalTab {
     this.term.onTitleChange((title) => this.onTitle?.(title));
   }
 
-  start(): Promise<void> {
-    return ptySpawn(this.id, this.term.cols, this.term.rows, (bytes) => {
+  start(cwd?: string): Promise<void> {
+    return ptySpawn(this.id, this.term.cols, this.term.rows, cwd, (bytes) => {
       this.term.write(bytes, () => this.ack(bytes.length));
       this.onOutput?.(bytes);
     }).catch((e) => this.term.write(`\r\nFailed to start shell: ${e}\r\n`));
@@ -66,7 +72,7 @@ export class TerminalTab {
       } catch {}
     }
     this.fit();
-    this.term.focus();
+    if (!(document.activeElement instanceof HTMLInputElement)) this.term.focus();
   }
 
   hide(): void {
@@ -81,6 +87,15 @@ export class TerminalTab {
 
   focus(): void {
     this.term.focus();
+  }
+
+  recentLines(n: number): string {
+    const buffer = this.term.buffer.active;
+    let end = buffer.length;
+    while (end > 0 && !buffer.getLine(end - 1)?.translateToString(true)) end--;
+    const lines: string[] = [];
+    for (let y = Math.max(0, end - n); y < end; y++) lines.push(buffer.getLine(y)?.translateToString(true) ?? "");
+    return lines.join("\n");
   }
 
   dispose(): void {

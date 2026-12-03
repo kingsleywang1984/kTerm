@@ -1,12 +1,13 @@
+import type { Permissions } from "./plugin-calls";
 import type { Shortcuts } from "./shortcuts";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 export type TabLocation = { cwd: string; repoRoot: string | null; branch: string | null };
 
-export function ptySpawn(id: number, cols: number, rows: number, onData: (bytes: Uint8Array) => void) {
+export function ptySpawn(id: number, cols: number, rows: number, cwd: string | undefined, onData: (bytes: Uint8Array) => void) {
   const channel = new Channel<ArrayBuffer>();
   channel.onmessage = (buf) => onData(new Uint8Array(buf));
-  return invoke<void>("pty_spawn", { id, cols, rows, onData: channel });
+  return invoke<void>("pty_spawn", { id, cols, rows, cwd: cwd ?? null, onData: channel });
 }
 
 export const ptyWrite = (id: number, data: string) => invoke<void>("pty_write", { id, data });
@@ -28,11 +29,15 @@ export type StartupConfig = {
   shortcuts: Shortcuts;
   configPath: string;
   cli: boolean;
+  permissions: Permissions;
+  assistant: string | null;
 };
 
 export const startupConfig = () => invoke<StartupConfig>("startup_config");
 export const startPlugins = () => invoke<string[]>("start_plugins");
 export const pluginCommand = (id: string, name: string) => invoke<void>("plugin_command", { id, name });
+export const pluginSend = (id: string, message: unknown) => invoke<boolean>("plugin_send", { id, message });
+export const publish = (topic: string, data: unknown, terminal: number) => invoke<void>("publish", { topic, data, terminal });
 export const pluginFocus = (focused: boolean) => invoke<void>("plugin_focus", { focused });
 export const stressMode = () => invoke<boolean>("stress_mode");
 export const mark = (label: string) => invoke<void>("mark", { label });

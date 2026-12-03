@@ -1,6 +1,8 @@
 mod setup;
+mod state;
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{BufRead, Write};
 
 const PROMPT: &str = "⚠ Claude Code not connected · run: kterm claude setup";
@@ -19,8 +21,24 @@ fn claude_dir() -> std::path::PathBuf {
 
 fn main() {
     let mut prompting = false;
+    let mut states: HashMap<u64, &'static str> = HashMap::new();
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+        let terminal = message["terminal"].as_u64();
+        if let (Some("terminalClosed"), Some(terminal)) = (message["type"].as_str(), terminal) {
+            states.remove(&terminal);
+        }
+        if let (Some("event"), Some(topic), Some(terminal)) = (message["type"].as_str(), message["topic"].as_str(), terminal) {
+            if let Some((state, detail)) = state::next_state(topic, &message["data"]) {
+                if states.get(&terminal).copied() != state {
+                    match state {
+                        Some(state) => states.insert(terminal, state),
+                        None => states.remove(&terminal),
+                    };
+                    emit(json!({ "type": "agentState", "terminal": terminal, "agent": "claude", "state": state, "detail": detail }));
+                }
+            }
+        }
         match (message["type"].as_str(), message["topic"].as_str()) {
             (Some("startup"), _) => match setup::state(&claude_dir()) {
                 setup::State::NotInstalled => {
