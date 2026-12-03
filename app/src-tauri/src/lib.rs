@@ -2,6 +2,7 @@ mod diff;
 mod event_log;
 mod platform;
 mod plugins;
+mod session;
 mod shortcuts;
 mod git;
 mod pty;
@@ -11,6 +12,7 @@ use diff::DiffTarget;
 use event_log::EventLog;
 use pty::PtyManager;
 use plugins::PluginHost;
+use session::{SavedSession, SessionStore};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -174,6 +176,7 @@ struct Kterm {
     snapshot: RwLock<Snapshot>,
     search: Vec<(PathBuf, bool)>,
     config_path: Option<PathBuf>,
+    restore_sessions: bool,
 }
 
 impl Kterm {
@@ -192,7 +195,7 @@ impl Kterm {
         if home.is_none() || resources.is_none() {
             snapshot.errors.insert(0, "plugins: cannot locate home or app resources".into());
         }
-        Self { snapshot: RwLock::new(snapshot), search, config_path }
+        Self { snapshot: RwLock::new(snapshot), search, config_path, restore_sessions: config.restore_sessions }
     }
 
     fn snapshot(&self) -> RwLockReadGuard<'_, Snapshot> {
@@ -270,6 +273,18 @@ fn startup_config(kterm: State<Kterm>, events: State<EventChannel>) -> StartupCo
         config_path: kterm.config_path.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         cli: events.cli,
         assistant: snapshot.assistant.clone(),
+    }
+}
+
+#[tauri::command]
+fn take_session(kterm: State<Kterm>, app: AppHandle) -> Option<SavedSession> {
+    app.try_state::<SessionStore>()?.take(&kterm.snapshot().found)
+}
+
+#[tauri::command]
+fn save_session(snapshot: SavedSession, app: AppHandle) {
+    if let Some(store) = app.try_state::<SessionStore>() {
+        store.save(snapshot);
     }
 }
 
@@ -728,15 +743,22 @@ pub fn run() {
                 log.prune();
                 app.manage(log);
             }
+            let kterm = Kterm::new(home, app.path().resource_dir().ok());
+            if let Some(dir) = data_dir.as_ref().filter(|_| cfg!(unix)) {
+                app.manage(SessionStore::new(dir.join("session.json"), kterm.restore_sessions));
+            }
             app.manage(PluginHost::new(data_dir));
-            app.manage(Kterm::new(home, app.path().resource_dir().ok()));
+            app.manage(kterm);
             app.manage(start_event_channel(app.handle()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, known_repos, changed_worktrees, startup_config, start_plugins, plugin_command, plugin_send, publish, plugin_focus, stress_mode, mark])
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, known_repos, changed_worktrees, startup_config, take_session, save_session, start_plugins, plugin_command, plugin_send, publish, plugin_focus, stress_mode, mark])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {
+            if let (tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit, Some(store)) = (&event, app.try_state::<SessionStore>()) {
+                store.freeze();
+            }
             if let tauri::RunEvent::Exit = event {
                 if let Some(socket) = &app.state::<EventChannel>().socket {
                     let _ = std::fs::remove_file(socket);

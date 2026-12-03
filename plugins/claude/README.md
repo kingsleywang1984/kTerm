@@ -5,6 +5,7 @@ Connects Claude Code to kTerm, once, for every Claude plugin ([claude-usage](../
 | Claude | kTerm topic |
 |---|---|
 | status line | `claude.statusline` |
+| `SessionStart` hook | `claude.sessionStart` |
 | `SessionEnd` hook | `claude.sessionEnd` |
 | `Stop` hook | `claude.stop` (no payload) |
 | `Notification` hook | `claude.notification` |
@@ -31,6 +32,7 @@ It adds to `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`), af
 {
   "statusLine": { "type": "command", "command": "\"${KTERM_SEND:-true}\" claude.statusline" },
   "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "\"${KTERM_SEND:-true}\" claude.sessionStart" }] }],
     "SessionEnd": [{ "hooks": [{ "type": "command", "command": "\"${KTERM_SEND:-true}\" claude.sessionEnd" }] }],
     "Stop": [{ "hooks": [{ "type": "command", "command": "\"${KTERM_SEND:-true}\" claude.stop </dev/null" }] }],
     "Notification": [{ "hooks": [{ "type": "command", "command": "\"${KTERM_SEND:-true}\" claude.notification" }] }],
@@ -54,6 +56,12 @@ The plugin turns the hooks into a generic agent state per terminal and reports i
 | `SessionEnd` | cleared |
 
 It is reported only when it changes.
+
+## Session restore
+
+On `SessionStart` the plugin tells kTerm how to resume the session (`resume`): `claude --resume <session_id>` in the session's working directory. `SessionEnd` clears it; when a Claude session was started inside another one in the same terminal, ending the inner one reports the outer one again. kTerm resumes the reported session automatically after a restart (macOS and Linux); only `claude` is allowed by this plugin's manifest (`"resume": ["claude"]`).
+
+If you connected Claude before this feature existed, the status bar asks for `kterm claude setup` again; re-run it once to add the `SessionStart` hook (existing entries are untouched).
 
 ## Limitations
 
