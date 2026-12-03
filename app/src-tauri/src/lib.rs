@@ -105,7 +105,8 @@ fn pty_ack(id: u32, bytes: usize, ptys: State<PtyManager>) {
 }
 
 #[tauri::command]
-async fn tab_location(id: u32, with_git: bool, ptys: State<'_, PtyManager>) -> Result<Option<TabLocation>, String> {
+async fn tab_location(id: u32, with_git: bool, ptys: State<'_, PtyManager>, repos: State<'_, git::Repos>) -> Result<Option<TabLocation>, String> {
+    repos.record(ptys.process_cwds(id));
     let Some(cwd) = ptys.foreground_cwd(id) else { return Ok(None) };
     let repo = with_git.then(|| git::repo_info(&cwd)).flatten();
     Ok(Some(TabLocation {
@@ -133,6 +134,17 @@ async fn diff_versions(target: DiffTarget, path: String, old_path: Option<String
 #[tauri::command]
 async fn git_targets(root: String) -> Result<Vec<git::GitTarget>, String> {
     git::list_targets(std::path::Path::new(&root))
+}
+
+#[tauri::command]
+async fn known_repos(repos: State<'_, git::Repos>) -> Result<Vec<git::Repo>, String> {
+    Ok(repos.known())
+}
+
+#[tauri::command]
+async fn changed_worktrees(repo_id: String, repos: State<'_, git::Repos>) -> Result<Vec<diff::ChangedWorktree>, String> {
+    let Some(repo) = repos.get(Path::new(&repo_id)) else { return Ok(Vec::new()) };
+    tauri::async_runtime::spawn_blocking(move || diff::changed_worktrees(&repo)).await.map_err(|e| e.to_string())
 }
 
 struct Snapshot {
@@ -707,6 +719,7 @@ pub fn run() {
     tauri::Builder::default()
         .menu(app_menu)
         .manage(PtyManager::default())
+        .manage(git::Repos::new(std::env::home_dir()))
         .setup(|app| {
             let home = app.path().home_dir().ok();
             let data_dir = home.as_deref().map(platform::data_dir);
@@ -720,7 +733,7 @@ pub fn run() {
             app.manage(start_event_channel(app.handle()));
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, startup_config, start_plugins, plugin_command, plugin_send, publish, plugin_focus, stress_mode, mark])
+        .invoke_handler(tauri::generate_handler![pty_spawn, pty_write, pty_resize, pty_kill, pty_kill_all, pty_ack, tab_location, pin_status, diff_summary, diff_versions, git_targets, known_repos, changed_worktrees, startup_config, start_plugins, plugin_command, plugin_send, publish, plugin_focus, stress_mode, mark])
         .build(tauri::generate_context!())
         .expect("error while running tauri application")
         .run(|app, event| {

@@ -1,4 +1,4 @@
-use crate::git::{git, git_capped, ref_exists, repo_root};
+use crate::git::{git, git_capped, git_dirs, ref_exists, repo_root, worktrees, Repo};
 use std::io::Read;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -76,6 +76,19 @@ fn default_branch(root: &Path) -> Option<String> {
         .map(String::from)
 }
 
+fn main_worktree_branch(root: &Path, target: &DiffTarget) -> Option<String> {
+    if !matches!(target, DiffTarget::WorkTree { .. }) {
+        return None;
+    }
+    let (git_dir, common) = git_dirs(root)?;
+    if git_dir == common {
+        return None;
+    }
+    let head = std::fs::read_to_string(common.join("HEAD")).ok()?;
+    let reference = head.trim().strip_prefix("ref: ")?;
+    reference.starts_with("refs/heads/").then(|| reference.to_string())
+}
+
 fn base(root: &Path, target: &DiffTarget) -> Result<String, String> {
     let head = head_ref(target);
     if !ref_exists(root, &format!("{head}^{{commit}}"))? {
@@ -84,11 +97,57 @@ fn base(root: &Path, target: &DiffTarget) -> Result<String, String> {
             DiffTarget::Branch { branch, .. } => Err(format!("unknown branch {branch}")),
         };
     }
-    let fork = default_branch(root).and_then(|d| git(root, &["merge-base", &d, &head]).ok());
+    let fork = main_worktree_branch(root, target)
+        .into_iter()
+        .chain(default_branch(root))
+        .filter_map(|b| git(root, &["merge-base", &b, &head]).ok())
+        .map(|commit| commit.trim().to_string())
+        .reduce(|main, default| if git(root, &["merge-base", "--is-ancestor", &main, &default]).is_ok() { default } else { main });
     match fork {
-        Some(commit) => Ok(commit.trim().to_string()),
+        Some(commit) => Ok(commit),
         None => Ok(git(root, &["rev-parse", &head])?.trim().to_string()),
     }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedWorktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    pub files: usize,
+}
+
+pub fn changed_worktrees(repo: &Repo) -> Vec<ChangedWorktree> {
+    let worktrees: Vec<_> = worktrees(&repo.main)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(path, _)| path.canonicalize().ok().as_ref() != Some(&repo.id))
+        .collect();
+    worktrees
+        .chunks(4)
+        .flat_map(|chunk| {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(path, branch)| {
+                        scope.spawn(move || ChangedWorktree { path: path.clone(), branch: branch.clone(), files: changed_count(path).unwrap_or(0) })
+                    })
+                    .collect();
+                handles.into_iter().filter_map(|h| h.join().ok()).collect::<Vec<_>>()
+            })
+        })
+        .filter(|w| w.files > 0)
+        .collect()
+}
+
+fn changed_count(dir: &Path) -> Result<usize, String> {
+    let root = repo_root(dir)?;
+    let base = base(&root, &DiffTarget::WorkTree { dir: dir.to_path_buf() })?;
+    let tracked = git(&root, &["diff", "--no-ext-diff", "-z", "--name-only", "--find-renames", &base, "--"])?;
+    let untracked = untracked(&root, None)?;
+    let paths: std::collections::HashSet<&str> =
+        tracked.split('\0').filter(|p| !p.is_empty()).chain(untracked.iter().map(String::as_str)).collect();
+    Ok(paths.len())
 }
 
 pub fn summary(target: &DiffTarget) -> Result<Vec<FileChange>, String> {
@@ -290,6 +349,7 @@ fn untracked_change(root: &Path, path: String) -> FileChange {
 mod tests {
     use super::*;
     use crate::git::testutil::*;
+    use crate::git::repo_of;
     use tempfile::TempDir;
 
     fn work_tree(dir: &Path) -> DiffTarget {
@@ -338,6 +398,43 @@ mod tests {
         let dst = TempDir::new().unwrap();
         run(dst.path(), &["clone", "-q", src.path().to_str().unwrap(), "c"]);
         assert_eq!(default_branch(&dst.path().join("c")).as_deref(), Some("origin/trunk"));
+    }
+
+    #[test]
+    fn linked_worktree_base_is_the_main_worktree_branch() {
+        let dir = repo();
+        let d = dir.path();
+        run(d, &["checkout", "-q", "-b", "feature"]);
+        commit_file(d, "feature.txt", "f\n");
+        let wts = TempDir::new().unwrap();
+        let wt = wts.path().join("sub");
+        run(d, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "sub"]);
+        commit_file(&wt, "sub.txt", "s\n");
+        assert_eq!(paths(&summary(&work_tree(&wt)).unwrap()), ["sub.txt"]);
+    }
+
+    #[test]
+    fn linked_worktree_base_is_the_more_recent_fork_point() {
+        let src = repo();
+        let dir = TempDir::new().unwrap();
+        let d = dir.path().join("c");
+        run(dir.path(), &["clone", "-q", src.path().to_str().unwrap(), d.to_str().unwrap()]);
+        commit_file(src.path(), "upstream.txt", "u\n");
+        run(&d, &["fetch", "-q"]);
+        let wt = dir.path().join("wt");
+        run(&d, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "wt", "origin/main"]);
+        assert!(summary(&work_tree(&wt)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn main_worktree_base_is_the_default_branch() {
+        let dir = repo();
+        let d = dir.path();
+        run(d, &["checkout", "-q", "-b", "feature"]);
+        commit_file(d, "feature.txt", "f\n");
+        let wts = TempDir::new().unwrap();
+        run(d, &["worktree", "add", "-q", wts.path().join("sub").to_str().unwrap(), "-b", "sub"]);
+        assert_eq!(paths(&summary(&work_tree(d)).unwrap()), ["feature.txt"]);
     }
 
     #[test]
@@ -564,6 +661,50 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(summary(&target).is_ok()).unwrap());
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(3)), Ok(true));
+    }
+
+    #[test]
+    fn changed_worktrees_lists_only_worktrees_with_changes() {
+        let dir = repo();
+        let d = dir.path().canonicalize().unwrap();
+        let wts = TempDir::new().unwrap();
+        let wt = |name: &str| {
+            let path = wts.path().canonicalize().unwrap().join(name);
+            run(&d, &["worktree", "add", "-q", path.to_str().unwrap(), "-b", name]);
+            path
+        };
+        let (committed, untracked, _clean) = (wt("committed"), wt("untracked"), wt("clean"));
+        commit_file(&committed, "c.txt", "c\n");
+        std::fs::write(untracked.join("u.txt"), "u\n").unwrap();
+        let mut changed: Vec<_> = changed_worktrees(&repo_of(&d).unwrap())
+            .into_iter()
+            .map(|w| (w.path, w.branch, w.files))
+            .collect();
+        changed.sort();
+        assert_eq!(
+            changed,
+            [(committed, Some("committed".to_string()), 1), (untracked, Some("untracked".to_string()), 1)]
+        );
+    }
+
+    #[test]
+    fn bare_repo_worktrees_are_one_known_repo() {
+        let src = repo();
+        let dir = TempDir::new().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        let bare = d.join("bare");
+        run(&d, &["clone", "-q", "--bare", src.path().to_str().unwrap(), bare.to_str().unwrap()]);
+        let (a, b) = (d.join("a"), d.join("b"));
+        run(&bare, &["worktree", "add", "-q", a.to_str().unwrap(), "-b", "a"]);
+        run(&bare, &["worktree", "add", "-q", b.to_str().unwrap(), "-b", "b"]);
+        std::fs::write(a.join("a.txt"), "a\n").unwrap();
+        std::fs::write(b.join("b.txt"), "b\n").unwrap();
+        let expected = Repo { id: bare.clone(), main: bare.clone() };
+        assert_eq!(repo_of(&a), Some(expected.clone()));
+        assert_eq!(repo_of(&b), Some(expected.clone()));
+        let mut changed: Vec<_> = changed_worktrees(&expected).into_iter().map(|w| w.path).collect();
+        changed.sort();
+        assert_eq!(changed, [a, b]);
     }
 
     #[test]
