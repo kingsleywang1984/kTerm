@@ -1,0 +1,11 @@
+{
+  "id": "manager",
+  "name": "Manager",
+  "description": "Talks to an ACP agent that watches your terminals and tells you when one needs you",
+  "command": "kterm-manager",
+  "args": [],
+  "shortcuts": [],
+  "capabilities": ["status", "notice", "card", "assistant", "terminals.read", "terminals.control"],
+  "events": ["agent.state", "card.close"],
+  "startup": true
+}

@@ -71,6 +71,7 @@ fn core_actions() -> Vec<CoreAction> {
         action("refreshDiff", "Refresh diff", "Cmd+R", "Ctrl+Shift+R"),
         action("toggleSidebar", "Collapse left panel", "Cmd+B", "Ctrl+Shift+B"),
         action("showShortcuts", "Show shortcuts", "Cmd+/", "Ctrl+Shift+/"),
+        action("askAssistant", "Ask assistant", "Cmd+K", "Ctrl+Shift+K"),
     ];
     actions.extend((1..=9).map(|i| action(&format!("workspace{i}"), &format!("Workspace {i}"), &format!("Cmd+{i}"), &format!("Alt+{i}"))));
     actions.extend(
@@ -301,6 +302,7 @@ mod tests {
             "refreshDiff=Cmd+KeyR",
             "toggleSidebar=Cmd+KeyB",
             "showShortcuts=Cmd+Slash",
+            "askAssistant=Cmd+KeyK",
         ]
         .iter()
         .map(|s| s.to_string())

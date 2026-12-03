@@ -2,8 +2,12 @@
 
 Planned work, in order.
 
-1. **Plugins for other coding agents** (Codex, Gemini CLI, opencode, …) — a bridge plugin per agent plus feature plugins, following the agent-integration pattern in `docs/plugins.md`; check what data each agent exposes (hooks, notify, status line) first.
-2. **MCP control interface** — let agents running in kTerm open tabs/workspaces and run commands, with explicit permissions.
+1. **Manager agent** — an ACP agent the user talks to that watches all workers and speaks up through cards, acting only through a kTerm toolbox with permissions; see `docs/superpowers/specs/2026-12-01-manager-agent-design.md`. Learning loops (user profile, knowledge base, skill improvement) come after it and need shell integration.
+   - **Codex support for the manager**: add a lockdown profile once `codex-acp` can exclude the user's and project's MCP servers for one session (it loads them today, and an empty override does not remove them).
+   - **Phase 2** (in the spec): acting on workers (`send`, `interrupt`, `run`, `close`) and answering a worker's permission from a card.
+   - Card `detail` while a worker stays `waiting` is not re-sent when it changes; a manager turn that never ends holds wakes indefinitely.
+   - **Notifier plugins** on the manager's `card.open`/`card.close` events: macOS system notification (when kTerm is in the background), phone push (ntfy, Telegram, …), voice output. Then a way for a notifier to answer a card (e.g. approve from the phone), which needs a plugin → kTerm card-action message with the same permission rules as on-screen cards.
+2. **Plugins for other coding agents** (Codex, Gemini CLI, opencode, …) — a bridge plugin per agent plus feature plugins, following the agent-integration pattern in `docs/plugins.md`; check what data each agent exposes (hooks, notify, status line) first.
 3. **Plugin sandboxing** — plugins run as the user with full file/network access; the manifest only limits what they can make kTerm do. kTerm itself must stay unsandboxed (child shells inherit the sandbox, which breaks a terminal). Options to evaluate when third-party plugins appear:
    - `sandbox-exec` profiles per plugin: simplest, but deprecated by Apple.
    - Plugins as sandboxed helper app bundles with their own entitlements (e.g. `com.apple.security.device.audio-input`, `network.client`): Apple-supported, but needs per-plugin signing and complicates building from source.

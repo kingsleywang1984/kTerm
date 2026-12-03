@@ -6,7 +6,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 - Status bar with the active terminal's path, branch and pinned worktree
 - Read-only, IDE-style diff of a worktree or branch (`⌘D`): side by side or inline, syntax highlighting, unchanged code folded, `]` / `[` to jump between changes
 - Pick or pin a worktree/branch for a terminal (`⌘G`)
-- Plugins for optional features; bundled: local, mixed Chinese/English dictation (`⌘⇧M`) and Claude Code usage in the status bar
+- Plugins for optional features; bundled: local, mixed Chinese/English dictation (`⌘⇧M`), Claude Code usage in the status bar, and a manager agent you ask with `⌘K`
 - Low memory over long uptimes: only the visible terminal holds a GPU renderer, PTY output is flow-controlled
 
 ## Platform support
@@ -43,6 +43,7 @@ kterm plugins disable voice
 | [claude](plugins/claude) | Connects Claude Code to kTerm (used by the Claude plugins below) |
 | [claude-usage](plugins/claude-usage) | Claude Code session context and 5-hour/weekly usage in the status bar |
 | [claude-attention](plugins/claude-attention) | Marks tabs whose Claude session waits for you (amber for permission requests) |
+| [manager](plugins/manager) | An agent (via ACP, Claude in v1) that watches your terminals and shows a card when one needs you; ask it anything with `⌘K` |
 
 To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
@@ -64,6 +65,7 @@ Press `⌘/` in kTerm (or run `kterm shortcuts`) to see every global shortcut, i
 | `]` / `[` | Next / previous change in the diff view |
 | `⌘B` | Collapse / expand the left panel |
 | `⌘⇧M` | Toggle voice input (voice plugin) |
+| `⌘K` | Ask the manager (manager plugin) |
 | `⌘/` | Show all shortcuts |
 | `Esc` | Close the shortcut list, git panel or diff view |
 

@@ -10,6 +10,8 @@ import {
   tabLocation,
   pluginCommand,
   pluginFocus,
+  pluginSend,
+  publish,
   startPlugins,
   startupConfig,
 } from "./api";
@@ -18,7 +20,10 @@ import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
 import { CollapsiblePanel } from "./resizer";
 import { Sidebar } from "./sidebar";
+import { AssistantView } from "./assistant";
 import { Badges } from "./badges";
+import { Card, CardQueue, CardView, ClosedCards, parseCard } from "./cards";
+import { AgentState, CallHost, Permissions, handleCall, levelFor, terminalInfos } from "./plugin-calls";
 import { PluginStatus, StatusBar, StatusItem } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
@@ -26,7 +31,7 @@ import { TerminalTab } from "./terminal-tab";
 import { exitStatus, insertSpacing, stripControl } from "./plugins";
 import { ShortcutsPanel } from "./shortcuts-panel";
 import { Shortcuts, eventCode } from "./shortcuts";
-import { Workspace, WorkspaceStore } from "./workspaces";
+import { Workspace, WorkspaceStore, workspaceName } from "./workspaces";
 
 const LOCATION_POLL_MS = 3000;
 
@@ -60,8 +65,22 @@ const pluginManifests = new Map<string, PluginManifest>();
 const pluginStatus = new Map<string, PluginStatus>();
 const terminalStatus = new Map<number, Map<string, PluginStatus>>();
 const badges = new Badges();
+const agentStates = new Map<number, AgentState & { plugin: string }>();
 let notices: string[] = [];
 let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+const TYPING_MS = 3000;
+let permissions: Permissions = {};
+const cards = new CardQueue();
+const cardView = new CardView(container, cardLocation, onCardAction);
+let cardTimer: ReturnType<typeof setTimeout> | undefined;
+let confirmations = 0;
+let assistantId: string | undefined;
+const assistantView = new AssistantView(
+  document.getElementById("card")!,
+  document.getElementById("statusbar")!,
+  (text) => assistantId && pluginSend(assistantId, { type: "userMessage", text }).catch(() => {}),
+  focusTerminal,
+);
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -74,20 +93,21 @@ function addWorkspace(): Workspace {
   return ws;
 }
 
-async function newWorkspace(): Promise<TerminalTab> {
-  return newTerminal(addWorkspace().id);
+async function newWorkspace(cwd?: string): Promise<TerminalTab> {
+  return newTerminal(addWorkspace().id, cwd);
 }
 
-async function newTerminal(workspaceId: number): Promise<TerminalTab> {
+async function newTerminal(workspaceId: number, cwd?: string): Promise<TerminalTab> {
   const info = store.addTerminal(workspaceId);
   const terminal = new TerminalTab(info.id, container);
   terminal.onTitle = (title) => {
     const ws = store.workspaceOf(info.id);
     if (ws?.tabs.update(info.id, { programTitle: title }) && ws === store.active()) scheduleRender();
   };
+  terminal.onInput = renderCards;
   terminals.set(info.id, terminal);
   render();
-  await terminal.start();
+  await terminal.start(cwd);
   return terminal;
 }
 
@@ -118,6 +138,7 @@ function render(): void {
   sidebar.setActive(ws?.id);
   renderBadges();
   renderStatus();
+  renderCards();
 }
 
 function renderBadges(): void {
@@ -148,7 +169,7 @@ function showNotices(messages: string[], mark = "⚠ "): void {
 function insertText(text: string): void {
   const terminal = visible();
   const clean = stripControl(text);
-  if (!terminal || !clean) return;
+  if (!clean || assistantView.insert(clean) || !terminal) return;
   const written = insertSpacing(clean, terminal.insertTail);
   ptyWrite(terminal.id, written).catch(() => {});
   terminal.insertTail = !/\s$/.test(written);
@@ -163,7 +184,112 @@ function onPluginMessage(id: string, line: string): void {
   else if (message.type === "badge" && typeof message.terminal === "number" && terminals.has(message.terminal)) {
     badges.set(id, message.terminal, message.state === "done" || message.state === "waiting" ? message.state : null);
     renderBadges();
+  } else if (message.type === "agentState" && typeof message.terminal === "number" && terminals.has(message.terminal)) {
+    if (typeof message.state === "string") {
+      agentStates.set(message.terminal, { agent: String(message.agent ?? id), state: message.state, detail: typeof message.detail === "string" ? message.detail : undefined, plugin: id });
+    } else agentStates.delete(message.terminal);
+  } else if (message.type === "call" && Number.isInteger(message.id)) onCall(id, message);
+  else if (message.type === "card") onCardMessage(id, message);
+  else if (message.type === "assistantMessage" && id === assistantId && typeof message.turn === "string") {
+    assistantView.chunk(message.turn, String(message.text ?? ""), message.done === true);
   }
+}
+
+function typingLeft(): number {
+  return TYPING_MS - (Date.now() - (visible()?.lastInput ?? 0));
+}
+
+function typingRecently(): boolean {
+  return typingLeft() > 0;
+}
+
+function renderCards(): void {
+  clearTimeout(cardTimer);
+  if (cards.empty && !cardView.shown.length) return;
+  const focused = document.hasFocus();
+  const left = typingLeft();
+  cardView.show(cards.visible({ focused, looking: focused ? visibleId : undefined, typingRecently: left > 0, terminals: new Set(terminals.keys()) }));
+  cards.reveal(cardView.shown);
+  if (left > 0 && !cards.empty) cardTimer = setTimeout(renderCards, left);
+}
+
+function cardLocation(card: Card): string {
+  const name = pluginManifests.get(card.plugin)?.name ?? card.plugin;
+  if (card.terminal === undefined) return name;
+  const ws = store.workspaceOf(card.terminal);
+  const tab = ws?.tabs.get(card.terminal);
+  return ws && tab ? `${workspaceName(ws)} · ${tabTitle(tab)}` : name;
+}
+
+function openCard(card: Card): void {
+  cards.add(card);
+  renderCards();
+  const { id, plugin, terminal, title, detail, actions } = card;
+  publish("card.open", { id, plugin, terminal, title, detail, actions, shown: cardView.shown.includes(card) }, terminal ?? 0).catch(() => {});
+}
+
+function closeCards({ cards: removed, outcome }: ClosedCards): void {
+  for (const { id, plugin, terminal, title } of removed) publish("card.close", { id, plugin, terminal, title, outcome }, terminal ?? 0).catch(() => {});
+  if (removed.length) renderCards();
+}
+
+function closeCard(card: Card, outcome: string): void {
+  if (cards.close(card, outcome)) closeCards({ cards: [card], outcome });
+}
+
+function onCardAction(card: Card, action: string): void {
+  if (card.confirm) return closeCard(card, action);
+  if (action === "focus" && card.terminal !== undefined) activateTerminal(card.terminal);
+  closeCard(card, action);
+  pluginSend(card.plugin, { type: "cardAction", id: card.id, action }).catch(() => {});
+}
+
+function onCardMessage(plugin: string, message: Record<string, unknown>): void {
+  const existing = typeof message.id === "string" ? cards.find(plugin, message.id) : undefined;
+  if (message.close === true) {
+    if (existing) closeCard(existing, "closed");
+    return;
+  }
+  const card = parseCard(plugin, message);
+  if (card && !existing && (card.terminal === undefined || terminals.has(card.terminal))) openCard(card);
+}
+
+function callHost(plugin: string): CallHost {
+  return {
+    level: (action) => levelFor(permissions, plugin, action),
+    list: () => terminalInfos(store.all(), store.activeTerminal()?.id, document.hasFocus(), agentStates),
+    output: (terminal, lines) => terminals.get(terminal)?.recentLines(lines),
+    focus: (terminal) => {
+      if (!terminals.has(terminal)) return false;
+      activateTerminal(terminal);
+      return true;
+    },
+    open: async (cwd, workspace) => {
+      if (workspace !== undefined && !store.get(workspace)) throw new Error("no such workspace");
+      return (await (workspace === undefined ? newWorkspace(cwd) : newTerminal(workspace, cwd))).id;
+    },
+    confirm: (text) =>
+      new Promise((resolve) =>
+        openCard({
+          id: `confirm-${++confirmations}`,
+          plugin,
+          kind: "confirm",
+          title: text,
+          actions: [{ id: "cancelled", label: "Cancel" }, { id: "confirmed", label: "Confirm", primary: true }],
+          confirm: resolve,
+        }),
+      ),
+    confirmPending: () => cards.confirmPending(plugin),
+    typing: () => typingRecently() || document.activeElement instanceof HTMLInputElement || diffView !== undefined || gitPanel !== undefined,
+  };
+}
+
+function onCall(plugin: string, message: { id: number; action?: unknown; args?: unknown }): void {
+  const args = message.args && typeof message.args === "object" && !Array.isArray(message.args) ? (message.args as Record<string, unknown>) : {};
+  const name = pluginManifests.get(plugin)?.name ?? plugin;
+  handleCall(name, { id: message.id, action: String(message.action), args }, callHost(plugin))
+    .then((result) => pluginSend(plugin, { type: "result", ...result }))
+    .catch(() => {});
 }
 
 function parseStatus(message: { text?: unknown; items?: unknown }): PluginStatus | undefined {
@@ -201,6 +327,12 @@ function setPluginStatus(id: string, terminal: unknown, status: PluginStatus | u
 function onPluginExit(id: string, code: number): void {
   badges.forgetPlugin(id);
   renderBadges();
+  for (const [terminal, agent] of agentStates) {
+    if (agent.plugin !== id) continue;
+    agentStates.delete(terminal);
+    publish("agent.state", { agent: agent.agent, state: null, detail: null, plugin: id }, terminal).catch(() => {});
+  }
+  closeCards(cards.forgetPlugin(id));
   for (const statuses of terminalStatus.values()) statuses.delete(id);
   const last = pluginStatus.get(id);
   const name = pluginManifests.get(id)?.name ?? id;
@@ -216,11 +348,16 @@ async function loadConfig(): Promise<string[]> {
   shortcuts = config.shortcuts;
   configPath = config.configPath;
   cliHint = config.cli;
+  permissions = config.permissions;
+  assistantId = config.assistant ?? undefined;
+  if (!assistantId) assistantView.close();
   for (const statuses of [pluginStatus, ...terminalStatus.values()]) {
     for (const id of [...statuses.keys()]) if (!pluginManifests.has(id)) statuses.delete(id);
   }
   for (const [id, manifest] of previous) {
-    if (JSON.stringify(pluginManifests.get(id)) !== manifest) badges.forgetPlugin(id);
+    if (JSON.stringify(pluginManifests.get(id)) === manifest) continue;
+    badges.forgetPlugin(id);
+    closeCards(cards.forgetPlugin(id));
   }
   renderStatus();
   renderBadges();
@@ -271,6 +408,8 @@ function closeTerminal(id: number): void {
   terminals.delete(id);
   terminalStatus.delete(id);
   badges.forgetTerminal(id);
+  agentStates.delete(id);
+  closeCards(cards.forgetTerminal(id));
   store.removeTerminal(id);
   if (!store.get(ws.id)) sidebar.remove(ws.id);
   if (store.all().length === 0) newWorkspace();
@@ -433,6 +572,9 @@ function runAction(id: string): boolean {
     case "showShortcuts":
       toggleShortcuts();
       return true;
+    case "askAssistant":
+      if (assistantId) assistantView.open();
+      return assistantId !== undefined;
     case "toggleSidebar":
       diffView ? diffView.toggleFiles() : sidebarPanel.toggle();
       return true;
@@ -441,7 +583,11 @@ function runAction(id: string): boolean {
 }
 
 const sidebarPanel = new CollapsiblePanel(document.getElementById("sidebar-handle")!, document.getElementById("sidebar")!, 120, 600);
-new ResizeObserver(() => visible()?.fit()).observe(container);
+new ResizeObserver(() => {
+  visible()?.fit();
+  cardView.layout();
+  cards.reveal(cardView.shown);
+}).observe(container);
 window.addEventListener("keydown", onKeyDown, true);
 listen<number>("pty-exit", (e) => closeTerminal(e.payload));
 const pluginListeners = Promise.all([
@@ -451,10 +597,12 @@ const pluginListeners = Promise.all([
 window.addEventListener("blur", () => {
   pluginFocus(false).catch(() => {});
   renderBadges();
+  renderCards();
 });
 window.addEventListener("focus", () => {
   pluginFocus(true).catch(() => {});
   renderBadges();
+  renderCards();
 });
 listen<string[]>("config-changed", (e) => {
   loadConfig()

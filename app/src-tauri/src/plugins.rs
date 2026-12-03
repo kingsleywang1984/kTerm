@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge"];
+const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control"];
+const RESERVED_TOPIC_PREFIXES: [&str; 2] = ["agent.", "card."];
 const RESERVED_IDS: &[&str] = &["plugins", "shortcuts", "reload", "send", "help", "completions", "complete", "commands"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
@@ -36,6 +37,8 @@ pub struct Manifest {
     #[serde(default)]
     pub events: Vec<String>,
     #[serde(default)]
+    pub log: Vec<String>,
+    #[serde(default)]
     pub startup: bool,
     #[serde(default)]
     pub label: Option<String>,
@@ -45,6 +48,8 @@ pub struct Manifest {
     pub requires: Vec<String>,
     #[serde(default)]
     pub commands: Vec<PluginCommand>,
+    #[serde(skip)]
+    pub settings: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +60,10 @@ pub struct PluginCommand {
 }
 
 impl Manifest {
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
     pub fn subscribes(&self, topic: &str) -> bool {
         self.events.iter().any(|e| e == topic)
             || topic
@@ -108,6 +117,8 @@ fn shortcut_values<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeMa
 pub struct PluginConfig {
     #[serde(default)]
     enabled: bool,
+    #[serde(flatten)]
+    settings: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -124,6 +135,8 @@ enum ToPlugin<'a> {
 struct FromPlugin {
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default)]
+    action: Option<String>,
 }
 
 fn valid_name(name: &str, extra: &[char]) -> bool {
@@ -148,6 +161,9 @@ pub fn parse_message(bytes: &[u8]) -> Option<Message> {
         ("event", rest) => {
             let (topic, terminal) = rest.split_once('\t')?;
             let data = serde_json::from_slice(body).ok()?;
+            if RESERVED_TOPIC_PREFIXES.iter().any(|prefix| topic.starts_with(prefix)) {
+                return None;
+            }
             Some(Message::Event(Event { topic: topic.to_string(), terminal: terminal.parse().ok()?, data }))
         }
         ("command", rest) => Some(Message::Command(rest.split('\t').filter(|a| !a.is_empty()).map(String::from).collect())),
@@ -249,7 +265,10 @@ pub fn discover(search: &[(PathBuf, bool)], config: &Config) -> (Vec<Found>, Vec
             errors.push(format!("{id}: plugin not found"));
             continue;
         };
-        let manifest = load_manifest(&dir);
+        let mut manifest = load_manifest(&dir);
+        if let Ok(manifest) = &mut manifest {
+            manifest.settings = config.plugins.get(&id).map(|p| p.settings.clone()).unwrap_or_default();
+        }
         if let (true, Err(e)) = (enabled, &manifest) {
             errors.push(format!("{id}: {e}"));
         }
@@ -258,11 +277,22 @@ pub fn discover(search: &[(PathBuf, bool)], config: &Config) -> (Vec<Found>, Vec
     (found, errors)
 }
 
-pub fn allowed(manifest: &Manifest, line: &str) -> bool {
-    match serde_json::from_str::<FromPlugin>(line) {
-        Ok(FromPlugin { kind }) if CAPABILITIES.contains(&kind.as_str()) => manifest.capabilities.contains(&kind),
-        Ok(_) => true,
-        Err(_) => false,
+pub fn required_capability(action: &str) -> Option<&'static str> {
+    match action {
+        "terminals.list" | "terminals.output" => Some("terminals.read"),
+        "terminals.focus" | "terminals.open" => Some("terminals.control"),
+        _ => None,
+    }
+}
+
+pub fn allowed(manifest: &Manifest, message: &serde_json::Value) -> bool {
+    let Ok(FromPlugin { kind, action }) = FromPlugin::deserialize(message) else { return false };
+    match kind.as_str() {
+        "log" => false,
+        "assistantMessage" => manifest.has_capability("assistant"),
+        "call" => action.as_deref().and_then(required_capability).is_some_and(|c| manifest.has_capability(c)),
+        kind if CAPABILITIES.contains(&kind) => manifest.has_capability(kind),
+        _ => true,
     }
 }
 
@@ -371,6 +401,7 @@ impl PluginHost {
         on_exit: impl FnOnce(i32) + Send + 'static,
     ) -> Result<Running, String> {
         let mut command = Command::new(crate::platform::executable(dir, &manifest.command));
+        command.env("KTERM_PLUGIN_CONFIG", serde_json::to_string(&manifest.settings).map_err(|e| e.to_string())?);
         if let Some(data_dir) = &self.data_dir {
             command.env("KTERM_DATA_DIR", data_dir);
         }
@@ -432,15 +463,22 @@ impl PluginHost {
         }
     }
 
+    pub fn send(&self, id: &str, message: &serde_json::Value) -> bool {
+        let running = self.running.lock().unwrap();
+        let Some(plugin) = running.get(id).filter(|p| exit_code(&p.child).is_none()) else { return false };
+        serde_json::to_string(message).is_ok_and(|message| plugin.input.try_send(message).is_ok())
+    }
+
     pub fn running_ids(&self) -> Vec<String> {
         let running = self.running.lock().unwrap();
         running.iter().filter(|(_, p)| exit_code(&p.child).is_none()).map(|(id, _)| id.clone()).collect()
     }
 
-    pub fn stop(&self, id: &str) {
-        let Some(plugin) = self.running.lock().unwrap().remove(id) else { return };
+    pub fn stop(&self, id: &str) -> bool {
+        let Some(plugin) = self.running.lock().unwrap().remove(id) else { return false };
         plugin.stopped.store(true, Ordering::SeqCst);
         std::thread::spawn(move || terminate(plugin, Instant::now() + SHUTDOWN_GRACE));
+        true
     }
 
     pub fn shutdown(&self) {
@@ -458,6 +496,10 @@ mod tests {
     #[cfg(unix)]
     use std::sync::atomic::{AtomicI32, Ordering};
     use tempfile::TempDir;
+
+    fn json(line: &str) -> serde_json::Value {
+        serde_json::from_str(line).unwrap()
+    }
 
     #[cfg(unix)]
     fn wait_until(mut f: impl FnMut() -> bool) -> bool {
@@ -618,7 +660,8 @@ mod tests {
         host.run(&m, &dir, "toggle", move |l| *p.lock().unwrap() = l, move |exit| c.store(exit, Ordering::SeqCst)).unwrap();
         assert!(wait_until(|| !pid.lock().unwrap().is_empty()));
         assert_eq!(host.running_ids(), std::slice::from_ref(&m.id));
-        host.stop(&m.id);
+        assert!(host.stop(&m.id));
+        assert!(!host.stop(&m.id));
         let alive = || std::process::Command::new("kill").args(["-0", &pid.lock().unwrap()]).status().unwrap().success();
         assert!(wait_until(|| !alive()));
         assert!(host.running_ids().is_empty());
@@ -667,13 +710,74 @@ mod tests {
         let root = TempDir::new().unwrap();
         let dir = write_plugin(root.path(), "demo", &manifest_json("demo", "demo", &["status"]));
         let m = load_manifest(&dir).unwrap();
-        assert!(allowed(&m, r#"{"type":"status","text":"x"}"#));
-        assert!(!allowed(&m, r#"{"type":"insertText","text":"rm -rf"}"#));
-        assert!(allowed(&m, r#"{"type":"other"}"#));
-        assert!(!allowed(&m, r#"{"type":"notice","text":"x"}"#));
-        assert!(!allowed(&m, r#"{"type":"badge","terminal":1,"state":"done"}"#));
+        assert!(allowed(&m, &json(r#"{"type":"status","text":"x"}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"insertText","text":"rm -rf"}"#)));
+        assert!(allowed(&m, &json(r#"{"type":"other"}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"notice","text":"x"}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"badge","terminal":1,"state":"done"}"#)));
         let noticing = write_plugin(root.path(), "noticing", &manifest_json("noticing", "noticing", &["notice"]));
-        assert!(allowed(&load_manifest(&noticing).unwrap(), r#"{"type":"notice","text":"x"}"#));
+        assert!(allowed(&load_manifest(&noticing).unwrap(), &json(r#"{"type":"notice","text":"x"}"#)));
+    }
+
+    #[test]
+    fn assistant_message_needs_the_assistant_capability() {
+        let root = TempDir::new().unwrap();
+        let plain = write_plugin(root.path(), "plain", &manifest_json("plain", "plain", &["status"]));
+        let manager = write_plugin(root.path(), "manager", &manifest_json("manager", "manager", &["assistant"]));
+        let line = json(r#"{"type":"assistantMessage","turn":"t1","text":"hi","done":false}"#);
+        assert!(!allowed(&load_manifest(&plain).unwrap(), &line));
+        assert!(allowed(&load_manifest(&manager).unwrap(), &line));
+    }
+
+    #[test]
+    fn call_needs_the_capability_of_its_action() {
+        let root = TempDir::new().unwrap();
+        let dir = write_plugin(root.path(), "demo", &manifest_json("demo", "demo", &["terminals.read"]));
+        let m = load_manifest(&dir).unwrap();
+        assert!(allowed(&m, &json(r#"{"type":"call","id":1,"action":"terminals.list"}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"call","id":1,"action":"terminals.focus"}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"call","id":1,"action":"unknown"}"#)));
+        let bare = write_plugin(root.path(), "bare", &manifest_json("bare", "bare", &[]));
+        assert!(!allowed(&load_manifest(&bare).unwrap(), &json(r#"{"type":"call","id":1,"action":"terminals.list"}"#)));
+    }
+
+    #[test]
+    fn reserved_topics_are_rejected_from_terminals() {
+        assert!(parse_message(b"event\tagent.state\t3\n{}").is_none());
+        assert!(parse_message(b"event\tcard.open\t3\n{}").is_none());
+        assert!(parse_message(b"event\tclaude.stop\t3\n{}").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_settings_reach_the_plugin() {
+        let root = TempDir::new().unwrap();
+        let (_, dir) = script_plugin(root.path(), "echo \"$KTERM_PLUGIN_CONFIG\"; cat > /dev/null", &[]);
+        let config: Config = serde_json::from_str(r#"{"plugins":{"demo":{"enabled":true,"command":["a"]}}}"#).unwrap();
+        let (found, _) = discover(&[(root.path().to_path_buf(), false)], &config);
+        let manifest = found[0].manifest.as_ref().unwrap();
+        let host = PluginHost::default();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.start(manifest, &dir, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(wait_until(|| lines.lock().unwrap().first().map(String::as_str) == Some(r#"{"command":["a"]}"#)));
+        host.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_reaches_a_running_plugin_only() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "while read l; do echo \"$l\"; done", &[]);
+        let host = PluginHost::default();
+        let message = serde_json::json!({"type":"result","id":1});
+        assert!(!host.send(&m.id, &message));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.start(&m, &dir, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(host.send(&m.id, &message));
+        assert!(wait_until(|| lines.lock().unwrap().iter().any(|l| l == r#"{"type":"result","id":1}"#)));
+        host.shutdown();
     }
 
     #[cfg(unix)]
