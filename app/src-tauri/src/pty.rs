@@ -130,6 +130,15 @@ impl PtyManager {
         let pid = crate::platform::foreground_pid(&*self.sessions.lock().unwrap().get(&id)?.master)?;
         crate::platform::process_cwd(pid)
     }
+
+    pub fn process_cwds(&self, id: u32) -> Vec<PathBuf> {
+        let shell = self.sessions.lock().unwrap().get(&id).and_then(|s| s.child.process_id());
+        let Some(shell) = shell.and_then(|pid| i32::try_from(pid).ok()) else { return Vec::new() };
+        std::iter::once(shell)
+            .chain(crate::platform::descendant_pids(shell))
+            .filter_map(crate::platform::process_cwd)
+            .collect()
+    }
 }
 
 fn size(cols: u16, rows: u16) -> PtySize {
@@ -240,6 +249,16 @@ mod tests {
         assert!(wait_until(Duration::from_secs(2), || {
             mgr.foreground_cwd(1) == std::fs::canonicalize("/tmp").ok()
         }));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn process_cwds_include_descendants() {
+        let mgr = PtyManager::default();
+        collect(&mgr, 1, "sh -c 'cd /tmp && sleep 3' & sleep 3");
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert!(wait_until(Duration::from_secs(2), || mgr.process_cwds(1).contains(&tmp)));
+        mgr.kill(1);
     }
 
     #[test]

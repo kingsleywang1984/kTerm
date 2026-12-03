@@ -59,3 +59,7 @@ export const diffSummary = (target: DiffTarget) => invoke<FileChange[]>("diff_su
 export const diffVersions = (target: DiffTarget, path: string, oldPath: string | null) =>
   invoke<Versions>("diff_versions", { target, path, oldPath });
 export const gitTargets = (root: string) => invoke<GitTarget[]>("git_targets", { root });
+export type Repo = { id: string; main: string };
+export type ChangedWorktree = { path: string; branch: string | null; files: number };
+export const knownRepos = () => invoke<Repo[]>("known_repos");
+export const changedWorktrees = (repoId: string) => invoke<ChangedWorktree[]>("changed_worktrees", { repoId });
