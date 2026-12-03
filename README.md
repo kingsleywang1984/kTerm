@@ -5,7 +5,7 @@ A lightweight macOS terminal for running many coding agents (Claude Code, Codex,
 - Workspaces in a sidebar, terminal tabs inside each workspace
 - Status bar with the active terminal's path, branch and pinned worktree
 - Read-only, IDE-style diff of a worktree or branch (`⌘D`): side by side or inline, syntax highlighting, unchanged code folded, `]` / `[` to jump between changes
-- Pick or pin a worktree/branch for a terminal (`⌘G`)
+- Git panel (`⌘G`) to pick or pin a worktree/branch for a terminal: lists, grouped by repository, every worktree with changes in the repositories your terminals have worked in (plus the active repository's branches without a worktree); a linked worktree is compared with the more recent of its fork points with the main worktree's branch and the default branch, the main worktree with the default branch
 - Plugins for optional features; bundled: local, mixed Chinese/English dictation (`⌘⇧M`) and Claude Code usage in the status bar
 - Low memory over long uptimes: only the visible terminal holds a GPU renderer, PTY output is flow-controlled
 

@@ -135,6 +135,56 @@ pub fn process_cwd(_pid: i32) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "macos")]
+fn child_pids(pid: i32) -> Vec<i32> {
+    let mut pids = vec![0i32; 1024];
+    let size = (pids.len() * std::mem::size_of::<i32>()) as libc::c_int;
+    let ret = unsafe { libc::proc_listchildpids(pid, pids.as_mut_ptr() as *mut libc::c_void, size) };
+    pids.truncate(ret.clamp(0, pids.len() as libc::c_int) as usize);
+    pids.retain(|&p| p > 0);
+    pids
+}
+
+#[cfg(target_os = "macos")]
+pub fn descendant_pids(pid: i32) -> Vec<i32> {
+    walk_children(pid, child_pids)
+}
+
+#[cfg(target_os = "linux")]
+pub fn descendant_pids(pid: i32) -> Vec<i32> {
+    let mut children: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    for child in entries.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok()) {
+        let parent = std::fs::read_to_string(format!("/proc/{child}/stat"))
+            .ok()
+            .and_then(|stat| stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse::<i32>().ok());
+        if let Some(parent) = parent {
+            children.entry(parent).or_default().push(child);
+        }
+    }
+    walk_children(pid, |p| children.get(&p).cloned().unwrap_or_default())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn walk_children(pid: i32, children: impl Fn(i32) -> Vec<i32>) -> Vec<i32> {
+    let mut found = Vec::new();
+    let mut pending = vec![pid];
+    while let Some(parent) = pending.pop() {
+        for child in children(parent) {
+            if child != pid && !found.contains(&child) {
+                found.push(child);
+                pending.push(child);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn descendant_pids(_pid: i32) -> Vec<i32> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

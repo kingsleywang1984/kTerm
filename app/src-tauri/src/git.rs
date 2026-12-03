@@ -1,7 +1,9 @@
 use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 #[derive(Debug)]
 pub struct RepoInfo {
@@ -81,6 +83,77 @@ pub fn repo_info(dir: &Path) -> Option<RepoInfo> {
     Some(RepoInfo { root, branch })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Repo {
+    pub id: PathBuf,
+    pub main: PathBuf,
+}
+
+pub(crate) fn git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = dir.ancestors().map(|d| d.join(".git")).find(|p| p.exists())?;
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let link = std::fs::read_to_string(&dot_git).ok()?;
+        dot_git.parent()?.join(link.strip_prefix("gitdir:")?.trim())
+    };
+    let common = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(common) => git_dir.join(common.trim()),
+        Err(_) => git_dir.clone(),
+    };
+    Some((git_dir.canonicalize().ok()?, common.canonicalize().ok()?))
+}
+
+pub fn repo_of(dir: &Path) -> Option<Repo> {
+    let (_, id) = git_dirs(dir)?;
+    let main = if id.file_name()? == ".git" { id.parent()?.to_path_buf() } else { id.clone() };
+    Some(Repo { id, main })
+}
+
+#[derive(Default)]
+pub struct Repos {
+    home: Option<PathBuf>,
+    by_cwd: Mutex<HashMap<PathBuf, Repo>>,
+    known: Mutex<BTreeMap<PathBuf, Repo>>,
+}
+
+impl Repos {
+    pub fn new(home: Option<PathBuf>) -> Self {
+        Self { home: home.and_then(|h| h.canonicalize().ok()), ..Self::default() }
+    }
+
+    pub fn record(&self, mut cwds: Vec<PathBuf>) {
+        cwds.sort();
+        cwds.dedup();
+        {
+            let by_cwd = self.by_cwd.lock().unwrap();
+            cwds.retain(|cwd| !by_cwd.contains_key(cwd));
+        }
+        let found: Vec<(PathBuf, Repo)> = cwds
+            .into_iter()
+            .filter_map(|cwd| {
+                let repo = repo_of(&cwd).filter(|r| Some(&r.main) != self.home.as_ref())?;
+                Some((cwd, repo))
+            })
+            .collect();
+        {
+            let mut known = self.known.lock().unwrap();
+            for (_, repo) in &found {
+                known.entry(repo.id.clone()).or_insert_with(|| repo.clone());
+            }
+        }
+        self.by_cwd.lock().unwrap().extend(found);
+    }
+
+    pub fn known(&self) -> Vec<Repo> {
+        self.known.lock().unwrap().values().cloned().collect()
+    }
+
+    pub fn get(&self, id: &Path) -> Option<Repo> {
+        self.known.lock().unwrap().get(id).cloned()
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitTarget {
@@ -89,9 +162,8 @@ pub struct GitTarget {
     pub is_current: bool,
 }
 
-pub fn list_targets(root: &Path) -> Result<Vec<GitTarget>, String> {
-    let current = root.canonicalize().ok();
-    let mut targets: Vec<GitTarget> = git(root, &["worktree", "list", "--porcelain"])?
+pub(crate) fn worktrees(dir: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
+    Ok(git(dir, &["worktree", "list", "--porcelain"])?
         .split("\n\n")
         .filter_map(|block| {
             let path = PathBuf::from(block.lines().find_map(|l| l.strip_prefix("worktree "))?);
@@ -99,8 +171,18 @@ pub fn list_targets(root: &Path) -> Result<Vec<GitTarget>, String> {
                 .lines()
                 .find_map(|l| l.strip_prefix("branch refs/heads/"))
                 .map(String::from);
+            Some((path, branch))
+        })
+        .collect())
+}
+
+pub fn list_targets(root: &Path) -> Result<Vec<GitTarget>, String> {
+    let current = root.canonicalize().ok();
+    let mut targets: Vec<GitTarget> = worktrees(root)?
+        .into_iter()
+        .map(|(path, branch)| {
             let is_current = path.canonicalize().ok() == current;
-            Some(GitTarget { branch, worktree: Some(path), is_current })
+            GitTarget { branch, worktree: Some(path), is_current }
         })
         .collect();
     let free: Vec<GitTarget> = git(root, &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"])?
@@ -195,6 +277,47 @@ mod tests {
         run(dir.path(), &["branch", "foo"]);
         let branches: Vec<_> = list_targets(dir.path()).unwrap().into_iter().filter_map(|t| t.branch).collect();
         assert_eq!(branches, ["main", "foo"]);
+    }
+
+    #[test]
+    fn repo_of_handles_nested_dirs_worktrees_and_non_repos() {
+        let dir = repo();
+        let d = dir.path().canonicalize().unwrap();
+        let sub = d.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        let wt = d.parent().unwrap().join(format!("{}-w", d.file_name().unwrap().to_str().unwrap()));
+        run(&d, &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "w"]);
+        let expected = Some(Repo { id: d.join(".git"), main: d.clone() });
+        assert_eq!(repo_of(&d), expected);
+        assert_eq!(repo_of(&sub), expected);
+        assert_eq!(repo_of(&wt), expected);
+        assert_eq!(repo_of(TempDir::new().unwrap().path()), None);
+        std::fs::remove_dir_all(wt).unwrap();
+    }
+
+    #[test]
+    fn repos_recognise_a_dir_initialised_after_it_was_recorded() {
+        let dir = TempDir::new().unwrap();
+        let d = dir.path().canonicalize().unwrap();
+        let repos = Repos::default();
+        repos.record(vec![d.clone()]);
+        assert!(repos.known.lock().unwrap().is_empty());
+        init(&d);
+        repos.record(vec![d.clone()]);
+        assert_eq!(repos.known.lock().unwrap().keys().collect::<Vec<_>>(), [&d.join(".git")]);
+    }
+
+    #[test]
+    fn home_repo_is_never_known() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        init(&home);
+        let project = home.join("project");
+        std::fs::create_dir(&project).unwrap();
+        init(&project);
+        let repos = Repos::new(Some(dir.path().to_path_buf()));
+        repos.record(vec![home.join("notes"), home.clone(), project.clone()]);
+        assert_eq!(repos.known(), [repo_of(&project).unwrap()]);
     }
 
     #[test]
