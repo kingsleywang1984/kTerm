@@ -38,8 +38,19 @@ function withCodeSpans(text: string): Node[] {
   });
 }
 
+export function renderEntries(el: HTMLElement, entries: TranscriptEntry[], prefix: string): void {
+  el.replaceChildren(
+    ...entries.map(({ role, text }) => {
+      const entry = document.createElement("div");
+      entry.className = `${prefix} ${role}`;
+      entry.append(...withCodeSpans(text));
+      return entry;
+    }),
+  );
+  el.scrollTop = el.scrollHeight;
+}
+
 export class AssistantView {
-  private readonly transcript = new Transcript();
   private readonly bar = document.createElement("div");
   private readonly drawer = document.createElement("div");
   private readonly input = document.createElement("input");
@@ -48,8 +59,10 @@ export class AssistantView {
   constructor(
     parent: HTMLElement,
     before: HTMLElement,
+    private readonly transcript: Transcript,
     private readonly send: (text: string) => void,
     private readonly onClose: () => void,
+    private readonly onChange: () => void,
   ) {
     this.bar.className = "assistant-bar";
     this.drawer.className = "assistant-drawer";
@@ -97,6 +110,7 @@ export class AssistantView {
     this.frame ||= requestAnimationFrame(() => {
       this.frame = 0;
       this.renderDrawer();
+      this.onChange();
     });
   }
 
@@ -104,8 +118,14 @@ export class AssistantView {
     const text = this.input.value.trim();
     if (!text) return;
     this.input.value = "";
+    this.drawer.hidden = false;
+    this.say(text);
+  }
+
+  say(text: string): void {
     this.transcript.user(text);
-    this.setDrawer(true);
+    this.renderDrawer();
+    this.onChange();
     this.send(text);
   }
 
@@ -116,14 +136,6 @@ export class AssistantView {
 
   private renderDrawer(): void {
     if (this.drawer.hidden) return;
-    this.drawer.replaceChildren(
-      ...this.transcript.entries().map(({ role, text }) => {
-        const el = document.createElement("div");
-        el.className = `assistant-entry ${role}`;
-        el.append(...withCodeSpans(text));
-        return el;
-      }),
-    );
-    this.drawer.scrollTop = this.drawer.scrollHeight;
+    renderEntries(this.drawer, this.transcript.entries(), "assistant-entry");
   }
 }

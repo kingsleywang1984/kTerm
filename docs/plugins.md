@@ -255,6 +255,14 @@ A plugin with `assistant` is the user's conversation partner. Only one enabled p
 - The user's text arrives as `{"type":"userMessage","text":"…"}`.
 - The plugin streams its reply as `{"type":"assistantMessage","turn":"3","text":"…","done":false}`: chunks of the same `turn` join into one message, `done: true` ends it. Plain text, backtick spans shown as code.
 
+While a plugin is inserting text (`insertText`, e.g. dictation), an utterance that starts with the assistant's name or an alias, not followed by an ASCII letter or digit (so "KT, …", "KT帮我…" and "KT" alone wake, "KTV" does not), enters voice conversation: a fog over the terminals shows the same transcript, and every inserted utterance is sent as a `userMessage` instead of reaching a terminal (the rest of the waking utterance, if any, is the first one). It ends when an utterance is exactly one of the end phrases (case and edge punctuation ignored), after the idle time with no utterance (counted from the last utterance or finished reply, paused while a reply streams; the fog fades during the last 20 seconds, or the last half of a shorter idle time), if the holder exits, or on `Esc`. While the fog is up it holds keyboard focus (unless a text field has it), so typed keys never reach a terminal; typing to the assistant goes through `⌘K`. Leaving activates the terminal that was active on entry if it still exists, without taking focus from a text field. Typed keys are never routed. The holder's entry in `config.json` sets it, every key optional:
+
+```json
+"voice": { "name": "KT", "aliases": [], "endPhrases": ["thanks", "thank you", "谢谢"], "idleSeconds": 180 }
+```
+
+`idleSeconds` is between 10 and 86400.
+
 ### Event log
 
 kTerm appends one JSON line per entry to `<kTerm data dir>/log/events-YYYY-MM-DD.jsonl` (UTC days) and at startup deletes those not modified in the last 30 days. Every line has `ts` (ms) and `kind`:

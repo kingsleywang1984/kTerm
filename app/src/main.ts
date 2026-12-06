@@ -17,12 +17,12 @@ import {
   startupConfig,
   takeSession,
 } from "./api";
-import type { PluginManifest, SavedSession, SavedTab } from "./api";
+import type { PluginManifest, StartupConfig, SavedSession, SavedTab } from "./api";
 import type { DiffView } from "./diff-view";
 import { GitPanel } from "./git-panel";
 import { CollapsiblePanel } from "./resizer";
 import { Sidebar } from "./sidebar";
-import { AssistantView } from "./assistant";
+import { AssistantView, Transcript } from "./assistant";
 import { Badges } from "./badges";
 import { Card, CardQueue, CardView, ClosedCards, parseCard } from "./cards";
 import { AgentState, CallHost, Permissions, handleCall, levelFor, terminalInfos } from "./plugin-calls";
@@ -35,6 +35,8 @@ import { ShortcutsPanel } from "./shortcuts-panel";
 import { Shortcuts, eventCode } from "./shortcuts";
 import { Workspace, WorkspaceStore, workspaceName } from "./workspaces";
 import { ResumeMap, commandLine, onFirstOutput, snapshot } from "./session";
+import { VoiceSession } from "./voice-mode";
+import { FogView } from "./fog";
 
 const LOCATION_POLL_MS = 3000;
 const RESUME_CONFIRM_MS = 120_000;
@@ -81,15 +83,21 @@ const cardView = new CardView(container, cardLocation, onCardAction);
 let cardTimer: ReturnType<typeof setTimeout> | undefined;
 let confirmations = 0;
 let assistantId: string | undefined;
+let voice: StartupConfig["voice"] = null;
 const resume = new ResumeMap();
 const emptySnapshot = JSON.stringify(snapshot([], resume, new Set()));
 let savedSnapshot = emptySnapshot;
+const transcript = new Transcript();
+const fog = new FogView(container, transcript);
 const assistantView = new AssistantView(
   document.getElementById("card")!,
   document.getElementById("statusbar")!,
+  transcript,
   (text) => assistantId && pluginSend(assistantId, { type: "userMessage", text }).catch(() => {}),
   focusTerminal,
+  () => voiceSession.render(),
 );
+const voiceSession = new VoiceSession(fog, (text) => assistantView.say(text), (id) => (id !== undefined && terminals.has(id) ? activateTerminal(id) : render()));
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -195,6 +203,7 @@ function showNotices(messages: string[], mark = "⚠ "): void {
 function insertText(text: string): void {
   const terminal = visible();
   const clean = stripControl(text);
+  if (clean && voiceSession.route(clean, voice, store.activeTerminal()?.id)) return;
   if (!clean || assistantView.insert(clean) || !terminal) return;
   const written = insertSpacing(clean, terminal.insertTail);
   ptyWrite(terminal.id, written).catch(() => {});
@@ -221,6 +230,7 @@ function onPluginMessage(id: string, line: string): void {
   else if (message.type === "card") onCardMessage(id, message);
   else if (message.type === "assistantMessage" && id === assistantId && typeof message.turn === "string") {
     assistantView.chunk(message.turn, String(message.text ?? ""), message.done === true);
+    voiceSession.reply(message.done === true);
   }
 }
 
@@ -354,6 +364,7 @@ function setPluginStatus(id: string, terminal: unknown, status: PluginStatus | u
 }
 
 function onPluginExit(id: string, code: number): void {
+  if (id === assistantId) voiceSession.exit();
   badges.forgetPlugin(id);
   renderBadges();
   for (const [terminal, agent] of agentStates) {
@@ -379,6 +390,8 @@ async function loadConfig(): Promise<string[]> {
   cliHint = config.cli;
   permissions = config.permissions;
   assistantId = config.assistant ?? undefined;
+  voice = config.voice;
+  if (!voice) voiceSession.exit();
   if (!assistantId) assistantView.close();
   for (const statuses of [pluginStatus, ...terminalStatus.values()]) {
     for (const id of [...statuses.keys()]) if (!pluginManifests.has(id)) statuses.delete(id);
@@ -395,7 +408,9 @@ async function loadConfig(): Promise<string[]> {
 }
 
 function focusTerminal(): void {
-  if (!diffView && !gitPanel && !shortcutsPanel) visible()?.focus();
+  if (diffView || gitPanel || shortcutsPanel) return;
+  if (voiceSession.active) voiceSession.focus();
+  else visible()?.focus();
 }
 
 function toggleShortcuts(): void {
@@ -540,6 +555,11 @@ function cycleTerminal(delta: number): void {
 
 function onKeyDown(e: KeyboardEvent): void {
   if (e.key === "Escape") openToken++;
+  if (e.key === "Escape" && voiceSession.exit()) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   if (e.key === "Escape" && (shortcutsPanel || gitPanel || diffView)) {
     e.preventDefault();
     if (shortcutsPanel) closeShortcuts();

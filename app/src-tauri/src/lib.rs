@@ -234,6 +234,32 @@ struct StartupConfig {
     cli: bool,
     permissions: BTreeMap<String, BTreeMap<&'static str, &'static str>>,
     assistant: Option<String>,
+    voice: Option<VoiceSettings>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VoiceSettings {
+    name: String,
+    aliases: Vec<String>,
+    end_phrases: Vec<String>,
+    idle_seconds: u64,
+}
+
+fn voice_settings(settings: &serde_json::Map<String, serde_json::Value>) -> VoiceSettings {
+    let field = |key: &str| settings.get("voice").and_then(|v| v.get(key));
+    let str_or = |key: &str, default: &str| field(key).and_then(|v| v.as_str()).unwrap_or(default).to_string();
+    let strings = |key: &str| field(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
+    let u64_or = |key: &str, default: u64| field(key).and_then(|v| v.as_u64()).unwrap_or(default);
+    VoiceSettings {
+        name: str_or("name", "KT"),
+        aliases: strings("aliases").unwrap_or_default(),
+        end_phrases: strings("endPhrases")
+            .filter(|p| !p.is_empty())
+            .or_else(|| field("endPhrase").and_then(|v| v.as_str()).map(|p| vec![p.to_string()]))
+            .unwrap_or_else(|| ["thanks", "thank you", "谢谢"].map(String::from).to_vec()),
+        idle_seconds: u64_or("idleSeconds", 180).clamp(10, 86400),
+    }
 }
 
 const DEFAULT_PERMISSIONS: [(&str, &str); 4] = [("terminals.list", "allow"), ("terminals.output", "allow"), ("terminals.focus", "allow"), ("terminals.open", "allow")];
@@ -265,6 +291,7 @@ struct PluginExit {
 fn startup_config(kterm: State<Kterm>, events: State<EventChannel>) -> StartupConfig {
     let snapshot = kterm.snapshot();
     let active: Vec<plugins::Manifest> = snapshot.found.iter().filter_map(plugins::Found::active).cloned().collect();
+    let voice = snapshot.assistant.as_ref().and_then(|id| active.iter().find(|m| &m.id == id)).map(|m| voice_settings(&m.settings));
     StartupConfig {
         permissions: active.iter().map(|m| (m.id.clone(), plugin_permissions(&m.settings))).collect(),
         plugins: active,
@@ -273,6 +300,7 @@ fn startup_config(kterm: State<Kterm>, events: State<EventChannel>) -> StartupCo
         config_path: kterm.config_path.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
         cli: events.cli,
         assistant: snapshot.assistant.clone(),
+        voice,
     }
 }
 
@@ -806,6 +834,29 @@ mod tests {
         assert_eq!(holder.as_deref(), Some("first"));
         assert_eq!(errors, ["second: only one plugin may provide the assistant (first already does)"]);
         assert_eq!(assistant_holder(&plugins[..2]), (None, vec![]));
+    }
+
+    #[test]
+    fn voice_settings_default_and_override() {
+        let settings = |v: serde_json::Value| v.as_object().unwrap().clone();
+        let default = voice_settings(&settings(serde_json::json!({})));
+        assert_eq!(default.name, "KT");
+        assert!(default.aliases.is_empty());
+        assert_eq!(default.end_phrases, ["thanks", "thank you", "谢谢"]);
+        assert_eq!(default.idle_seconds, 180);
+        let partial = voice_settings(&settings(serde_json::json!({ "voice": { "name": "Jarvis", "aliases": ["jar"] } })));
+        assert_eq!((partial.name.as_str(), partial.aliases, partial.end_phrases.len()), ("Jarvis", vec!["jar".to_string()], 3));
+        let list = voice_settings(&settings(serde_json::json!({ "voice": { "endPhrases": ["bye", 5], "endPhrase": "old" } })));
+        assert_eq!(list.end_phrases, ["bye"]);
+        let legacy = voice_settings(&settings(serde_json::json!({ "voice": { "endPhrase": "old" } })));
+        assert_eq!(legacy.end_phrases, ["old"]);
+        let wrong = voice_settings(&settings(serde_json::json!({ "voice": { "name": 5, "aliases": "x", "endPhrase": [], "idleSeconds": "9" } })));
+        assert_eq!((wrong.name.as_str(), wrong.end_phrases.len(), wrong.idle_seconds), ("KT", 3, 180));
+        assert!(wrong.aliases.is_empty());
+        let clamped = voice_settings(&settings(serde_json::json!({ "voice": { "idleSeconds": 3 } })));
+        assert_eq!(clamped.idle_seconds, 10);
+        let huge = voice_settings(&settings(serde_json::json!({ "voice": { "idleSeconds": u64::MAX } })));
+        assert_eq!(huge.idle_seconds, 86400);
     }
 
     #[test]

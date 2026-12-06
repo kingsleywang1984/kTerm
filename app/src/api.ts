@@ -31,6 +31,7 @@ export type StartupConfig = {
   cli: boolean;
   permissions: Permissions;
   assistant: string | null;
+  voice: { name: string; aliases: string[]; endPhrases: string[]; idleSeconds: number } | null;
 };
 
 export type SavedTab = { plugin: string; cwd: string; command: string[]; title: string | null };
