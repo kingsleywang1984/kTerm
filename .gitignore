@@ -5,3 +5,4 @@ app/src-tauri/plugins-dist/*
 !app/src-tauri/plugins-dist/.gitkeep
 app/src-tauri/helpers-dist/*
 !app/src-tauri/helpers-dist/.gitkeep
+development_docs/
