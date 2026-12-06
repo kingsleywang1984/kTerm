@@ -9,4 +9,5 @@ fi
 pnpm tauri build
 rm -rf "$TARGET"
 ditto src-tauri/target/release/bundle/macos/kTerm.app "$TARGET"
+rm -rf src-tauri/target/release/bundle/macos/kTerm.app
 echo "Installed $TARGET"

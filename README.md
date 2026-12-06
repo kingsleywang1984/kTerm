@@ -47,6 +47,10 @@ kterm plugins disable voice
 
 To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 
+## Voice conversation
+
+With dictation on (`⌘⇧M`) and the manager enabled, start an utterance with the manager's name (default `KT`, e.g. "KT, what is everyone doing?") to talk to it hands-free. A fog covers the terminals and shows the conversation; each utterance goes to the manager as one message, without pressing Enter. Say an end phrase (default `thanks`, `thank you` or `谢谢`, the whole utterance), stay silent for the idle time (default 3 minutes after its last reply; the fog fades during the last 20 seconds, or the last half if the idle time is shorter) or press `Esc` to leave. While the fog is up, keyboard focus is on it, so keys never reach a terminal; type to the manager with `⌘K`. Leaving returns to the terminal you were in, unless a text field has focus. The name only counts at the start of an utterance, so dictation into terminals works as before. See [plugins/manager](plugins/manager#voice-conversation) to change the name, aliases, end phrase or idle time.
+
 ## Session restore
 
 Claude Code sessions are resumed automatically after kTerm restarts (macOS and Linux): each returns in its workspace, tab and directory with `claude --resume`. Plain shells are not restored. A session you end (`/exit`) or whose tab you close is forgotten; quitting kTerm never forgets it. Set `"restoreSessions": false` in `config.json` to turn it off. It needs the `claude` plugin enabled (`kterm plugins enable claude`); if you set up Claude before this feature existed, run `kterm claude setup` once to add the `SessionStart` hook.

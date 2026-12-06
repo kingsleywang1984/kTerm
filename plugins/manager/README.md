@@ -34,7 +34,27 @@ The manager runs an agent of your choice through its [Agent Client Protocol](htt
 
    `permissions` is optional: per action `allow`, `ask` or `deny` (default `allow` for `terminals.list`, `terminals.output`, `terminals.focus`, `terminals.open`); see [docs/plugins.md](../../docs/plugins.md#calls).
 
-The session starts on the first message you send it or the first wake, not at launch, and a new one starts each time kTerm launches. Its working directory is `manager/` in kTerm's data directory, where kTerm writes `CLAUDE.md` once; you may edit it. kTerm never overwrites an existing `CLAUDE.md`, so delete yours to get the current default (for example, the line asking the model to set each card's `kind`: `waiting`, `done` or `info`, which colours the card).
+The session starts on the first message you send it or the first wake, not at launch, and a new one starts each time kTerm launches. Messages you send are marked as direct, so the agent answers in text and shows cards only when you ask; cards are for wake events. Its working directory is `manager/` in kTerm's data directory, where kTerm writes `CLAUDE.md` once; you may edit it. kTerm never overwrites an existing `CLAUDE.md`, so delete yours to get the current default (for example, the line asking the model to set each card's `kind`: `waiting`, `done` or `info`, which colours the card).
+
+## Voice conversation
+
+With dictation on (the `voice` plugin, `⌘⇧M`), start an utterance with the manager's name to talk to it without the keyboard: "KT, which terminal is waiting?" A fog covers the terminals and shows the conversation; each utterance after that is one message, no Enter needed. The name alone opens the fog and waits. Say `thanks`, `thank you` or `谢谢` (the whole utterance), stay silent for 3 minutes after its last reply (the fog fades during the last 20 seconds, or the last half of a shorter idle time) or press `Esc` to leave. While the fog is up, keys go to the fog, not a terminal; type to the manager with `⌘K`. Leaving returns to the terminal you were in, unless a text field has focus. A name later in a sentence is ignored, so dictation into terminals is unaffected.
+
+Change the defaults in the manager's entry in `config.json` (every key optional):
+
+```json
+{
+  "plugins": {
+    "manager": {
+      "enabled": true,
+      "command": ["claude-agent-acp"],
+      "voice": { "name": "KT", "aliases": ["K.T.", "Katie"], "endPhrases": ["thanks", "thank you", "谢谢"], "idleSeconds": 180 }
+    }
+  }
+}
+```
+
+Add `aliases` for the ways dictation misrecognises the name (check what it types when you say it). `idleSeconds` is between 10 and 86400.
 
 ## What it can and cannot do
 
