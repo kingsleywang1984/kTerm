@@ -77,18 +77,36 @@ test("idle_timer_ignores_repeated_chunks_and_restarts_on_a_finished_reply", () =
   vi.useRealTimers();
 });
 
+test("idle_timer_pauses_while_speaking_after_the_reply_is_done", () => {
+  vi.useFakeTimers();
+  let fading: number | undefined;
+  let expired = 0;
+  const idle = new IdleTimer(60, (seconds) => (fading = seconds), () => expired++);
+  idle.reply(false);
+  idle.speech(true);
+  idle.reply(true);
+  vi.advanceTimersByTime(120_000);
+  expect([expired, fading]).toEqual([0, undefined]);
+  idle.speech(false);
+  vi.advanceTimersByTime(59_000);
+  expect([expired, fading]).toEqual([0, 20]);
+  vi.advanceTimersByTime(1_000);
+  expect(expired).toBe(1);
+  vi.useRealTimers();
+});
+
 test("voice_session_routes_dictation_from_the_name_to_the_end_phrase", () => {
   const sent: string[] = [];
   const restored: (number | undefined)[] = [];
   const fog = { enter: vi.fn(), exit: vi.fn(), fade: vi.fn(), focus: vi.fn(), render: vi.fn() };
-  const session = new VoiceSession(fog, (text) => sent.push(text), (terminal) => restored.push(terminal));
+  const session = new VoiceSession(fog, (text) => sent.push(text), (terminal) => restored.push(terminal), () => {});
   const settings = { name: "KT", aliases: [], endPhrases: ["thanks"], idleSeconds: 60 };
-  expect(session.route("KT, hi", null, 1)).toBe(false);
-  expect(session.route("hello KT", settings, 1)).toBe(false);
-  expect(session.route("KT, hi", settings, 1)).toBe(true);
+  expect(session.route("KT, hi", null, 1, "voice")).toBe(false);
+  expect(session.route("hello KT", settings, 1, "voice")).toBe(false);
+  expect(session.route("KT, hi", settings, 1, "voice")).toBe(true);
   expect(session.active).toBe(true);
-  expect(session.route("ls", settings, 2)).toBe(true);
-  expect(session.route("Thanks!", settings, 2)).toBe(true);
+  expect(session.route("ls", settings, 2, "voice")).toBe(true);
+  expect(session.route("Thanks!", settings, 2, "voice")).toBe(true);
   expect(session.active).toBe(false);
   expect(session.exit()).toBe(false);
   expect(sent).toEqual(["hi", "ls"]);

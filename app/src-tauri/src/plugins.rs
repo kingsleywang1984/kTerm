@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control", "resume"];
-const RESERVED_TOPIC_PREFIXES: [&str; 2] = ["agent.", "card."];
+const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control", "resume", "speech"];
+const RESERVED_TOPIC_PREFIXES: [&str; 3] = ["agent.", "assistant.", "card."];
 const RESERVED_IDS: &[&str] = &["plugins", "shortcuts", "reload", "send", "help", "completions", "complete", "commands"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const EXIT_POLL: Duration = Duration::from_millis(20);
@@ -304,6 +304,7 @@ pub fn allowed(manifest: &Manifest, message: &serde_json::Value) -> bool {
     match kind.as_str() {
         "log" => false,
         "assistantMessage" => manifest.has_capability("assistant"),
+        "speaking" => manifest.has_capability("speech"),
         "call" => action.as_deref().and_then(required_capability).is_some_and(|c| manifest.has_capability(c)),
         "resume" => resume_allowed(manifest, message),
         kind if CAPABILITIES.contains(&kind) => manifest.has_capability(kind),
@@ -397,6 +398,10 @@ impl PluginHost {
     ) -> Result<(), String> {
         let message = ToPlugin::Event { topic: &event.topic, terminal: event.terminal, data: &event.data };
         self.start_and_send(manifest, dir, &message, true, on_line, on_exit)
+    }
+
+    pub fn deliver_to_running(&self, id: &str, event: &Event) -> bool {
+        self.send(id, &ToPlugin::Event { topic: &event.topic, terminal: event.terminal, data: &event.data })
     }
 
     fn start_and_send(
@@ -493,7 +498,7 @@ impl PluginHost {
         }
     }
 
-    pub fn send(&self, id: &str, message: &serde_json::Value) -> bool {
+    pub fn send(&self, id: &str, message: &impl Serialize) -> bool {
         let running = self.running.lock().unwrap();
         let Some(plugin) = running.get(id).filter(|p| exit_code(&p.child).is_none()) else { return false };
         serde_json::to_string(message).is_ok_and(|message| plugin.input.try_send(message).is_ok())
@@ -749,6 +754,9 @@ mod tests {
         assert!(!allowed(&m, &json(r#"{"type":"badge","terminal":1,"state":"done"}"#)));
         let noticing = write_plugin(root.path(), "noticing", &manifest_json("noticing", "noticing", &["notice"]));
         assert!(allowed(&load_manifest(&noticing).unwrap(), &json(r#"{"type":"notice","text":"x"}"#)));
+        assert!(!allowed(&m, &json(r#"{"type":"speaking","active":true}"#)));
+        let speaking = write_plugin(root.path(), "speaking", &manifest_json("speaking", "speaking", &["speech"]));
+        assert!(allowed(&load_manifest(&speaking).unwrap(), &json(r#"{"type":"speaking","active":true}"#)));
     }
 
     #[test]
@@ -815,6 +823,12 @@ mod tests {
         assert!(parse_message(b"event\tclaude.stop\t3\n{}").is_some());
     }
 
+    #[test]
+    fn assistant_topics_are_reserved_from_terminals() {
+        assert!(parse_message(b"event\tassistant.reply\t3\n{}").is_none());
+        assert!(parse_message(b"event\tassistant.mode\t3\n{}").is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn plugin_settings_reach_the_plugin() {
@@ -844,6 +858,27 @@ mod tests {
         host.start(&m, &dir, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
         assert!(host.send(&m.id, &message));
         assert!(wait_until(|| lines.lock().unwrap().iter().any(|l| l == r#"{"type":"result","id":1}"#)));
+        host.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_only_delivery_never_starts_a_plugin() {
+        let root = TempDir::new().unwrap();
+        let (m, dir) = script_plugin(root.path(), "while read l; do echo \"$l\"; done", &[]);
+        let host = PluginHost::default();
+        let event = Event {
+            topic: "assistant.reply".into(),
+            terminal: 0,
+            data: serde_json::value::to_raw_value(&serde_json::json!({"turn": 1})).unwrap(),
+        };
+        assert!(!host.deliver_to_running(&m.id, &event));
+        assert!(host.running_ids().is_empty());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        host.start(&m, &dir, move |l| sink.lock().unwrap().push(l), |_| {}).unwrap();
+        assert!(host.deliver_to_running(&m.id, &event));
+        assert!(wait_until(|| lines.lock().unwrap().iter().any(|l| l == r#"{"type":"event","topic":"assistant.reply","terminal":0,"data":{"turn":1}}"#)));
         host.shutdown();
     }
 

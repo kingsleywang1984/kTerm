@@ -88,7 +88,7 @@ const resume = new ResumeMap();
 const emptySnapshot = JSON.stringify(snapshot([], resume, new Set()));
 let savedSnapshot = emptySnapshot;
 const transcript = new Transcript();
-const fog = new FogView(container, transcript);
+const fog = new FogView(document.body, transcript);
 const assistantView = new AssistantView(
   document.getElementById("card")!,
   document.getElementById("statusbar")!,
@@ -97,7 +97,7 @@ const assistantView = new AssistantView(
   focusTerminal,
   () => voiceSession.render(),
 );
-const voiceSession = new VoiceSession(fog, (text) => assistantView.say(text), (id) => (id !== undefined && terminals.has(id) ? activateTerminal(id) : render()));
+const voiceSession = new VoiceSession(fog, (text) => assistantView.say(text), (id) => (id !== undefined && terminals.has(id) ? activateTerminal(id) : render()), (active) => publish("assistant.mode", { active }, 0).catch(() => {}));
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -200,10 +200,10 @@ function showNotices(messages: string[], mark = "⚠ "): void {
   }, NOTICE_MS);
 }
 
-function insertText(text: string): void {
+function insertText(source: string, text: string): void {
   const terminal = visible();
   const clean = stripControl(text);
-  if (clean && voiceSession.route(clean, voice, store.activeTerminal()?.id)) return;
+  if (clean && voiceSession.route(clean, voice, store.activeTerminal()?.id, source)) return;
   if (!clean || assistantView.insert(clean) || !terminal) return;
   const written = insertSpacing(clean, terminal.insertTail);
   ptyWrite(terminal.id, written).catch(() => {});
@@ -214,7 +214,7 @@ function onPluginMessage(id: string, line: string): void {
   if (!pluginManifests.has(id)) return;
   const message = JSON.parse(line);
   if (message.type === "notice" && message.text) showNotices([String(message.text)], "");
-  else if (message.type === "insertText") insertText(String(message.text ?? ""));
+  else if (message.type === "insertText") insertText(id, String(message.text ?? ""));
   else if (message.type === "status" && setPluginStatus(id, message.terminal, parseStatus(message))) renderStatus();
   else if (message.type === "badge" && typeof message.terminal === "number" && terminals.has(message.terminal)) {
     badges.set(id, message.terminal, message.state === "done" || message.state === "waiting" ? message.state : null);
@@ -228,9 +228,11 @@ function onPluginMessage(id: string, line: string): void {
     saveSnapshot();
   } else if (message.type === "call" && Number.isInteger(message.id)) onCall(id, message);
   else if (message.type === "card") onCardMessage(id, message);
+  else if (message.type === "speaking") voiceSession.speech(message.active === true);
   else if (message.type === "assistantMessage" && id === assistantId && typeof message.turn === "string") {
     assistantView.chunk(message.turn, String(message.text ?? ""), message.done === true);
     voiceSession.reply(message.done === true);
+    if (voiceSession.active) publish("assistant.reply", { turn: message.turn, text: String(message.text ?? ""), done: message.done === true }, 0).catch(() => {});
   }
 }
 
@@ -365,6 +367,7 @@ function setPluginStatus(id: string, terminal: unknown, status: PluginStatus | u
 
 function onPluginExit(id: string, code: number): void {
   if (id === assistantId) voiceSession.exit();
+  voiceSession.exitFrom(id);
   badges.forgetPlugin(id);
   renderBadges();
   for (const [terminal, agent] of agentStates) {

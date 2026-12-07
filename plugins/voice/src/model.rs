@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 const MODEL_NAME: &str = "ggml-large-v3-turbo-q5_0.bin";
 const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin";
+const KOKORO_NAME: &str = "kokoro-multi-lang-v1_1";
+const KOKORO_URL: &str = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_1.tar.bz2";
+const KOKORO_UNUSED: &[&str] = &["espeak-ng-data", "dict"];
 
 pub fn ensure_model(progress: impl Fn(u8)) -> Result<PathBuf, String> {
     let model = models_dir().join(MODEL_NAME);
@@ -10,6 +13,19 @@ pub fn ensure_model(progress: impl Fn(u8)) -> Result<PathBuf, String> {
         download(MODEL_URL, &model, progress)?;
     }
     Ok(model)
+}
+
+pub fn ensure_kokoro(progress: impl Fn(u8)) -> Result<PathBuf, String> {
+    let dir = models_dir().join(KOKORO_NAME);
+    if !dir_ready(&dir) {
+        let archive = models_dir().join(format!("{KOKORO_NAME}.tar.bz2"));
+        if !model_ready(&archive) {
+            download(KOKORO_URL, &archive, progress)?;
+        }
+        extract(&archive, &dir)?;
+        let _ = std::fs::remove_file(&archive);
+    }
+    Ok(dir)
 }
 
 fn models_dir() -> PathBuf {
@@ -28,6 +44,32 @@ fn part_path(path: &Path) -> PathBuf {
 
 fn model_ready(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.len() > 0) && !part_path(path).exists()
+}
+
+fn dir_ready(dir: &Path) -> bool {
+    dir.is_dir() && !part_path(dir).exists()
+}
+
+fn extract(archive: &Path, dest: &Path) -> Result<(), String> {
+    let part = part_path(dest);
+    let _ = std::fs::remove_dir_all(&part);
+    let result = (|| {
+        std::fs::create_dir_all(&part).map_err(|e| e.to_string())?;
+        let file = std::fs::File::open(archive).map_err(|e| e.to_string())?;
+        let mut tar = tar::Archive::new(bzip2::read::BzDecoder::new(file));
+        for entry in tar.entries().map_err(|e| e.to_string())? {
+            let mut entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path().map_err(|e| e.to_string())?.into_owned();
+            if path.components().nth(1).is_some_and(|c| KOKORO_UNUSED.iter().any(|u| c.as_os_str() == *u)) {
+                continue;
+            }
+            entry.unpack_in(&part).map_err(|e| e.to_string())?;
+        }
+        let _ = std::fs::remove_dir_all(dest);
+        std::fs::rename(part.join(KOKORO_NAME), dest).map_err(|e| e.to_string())
+    })();
+    let _ = std::fs::remove_dir_all(&part);
+    result
 }
 
 fn download(url: &str, dest: &Path, progress: impl Fn(u8)) -> Result<(), String> {

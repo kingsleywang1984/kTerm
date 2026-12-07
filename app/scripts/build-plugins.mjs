@@ -18,7 +18,7 @@ for (const entry of readdirSync(dist)) {
 }
 
 const cargoBuild = (dir, command) => {
-  execFileSync("cargo", ["build", "--release", "--manifest-path", join(dir, "Cargo.toml")], { stdio: "inherit" });
+  execFileSync("cargo", ["build", "--release", "--manifest-path", join(dir, "Cargo.toml")], { stdio: "inherit", cwd: dir });
   return join(dir, "target/release", command);
 };
 

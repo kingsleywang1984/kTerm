@@ -5,5 +5,6 @@
   "command": "kterm-voice",
   "args": [],
   "shortcuts": [{ "key": "Mod+Shift+M", "command": "toggle" }],
-  "capabilities": ["status", "insertText"]
+  "capabilities": ["status", "insertText", "notice", "speech"],
+  "events": ["assistant.mode", "assistant.reply"]
 }
