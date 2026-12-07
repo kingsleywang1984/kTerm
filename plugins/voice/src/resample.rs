@@ -2,19 +2,26 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 pub fn to_16k(samples: &[f32], channels: u16, rate: u32) -> Vec<f32> {
     let channels = channels.max(1) as usize;
-    let frames = samples.len() / channels;
     let mono = |i: usize| samples[i * channels..(i + 1) * channels].iter().sum::<f32>() / channels as f32;
+    interpolate(samples.len() / channels, rate, SAMPLE_RATE, mono)
+}
+
+pub fn resample(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
+    interpolate(samples.len(), from, to, |i| samples[i])
+}
+
+fn interpolate(frames: usize, from: u32, to: u32, sample: impl Fn(usize) -> f32) -> Vec<f32> {
     if frames == 0 {
         return Vec::new();
     }
-    let out_len = frames * SAMPLE_RATE as usize / rate as usize;
-    let step = rate as f64 / SAMPLE_RATE as f64;
+    let out_len = frames * to as usize / from as usize;
+    let step = from as f64 / to as f64;
     (0..out_len)
         .map(|i| {
             let pos = i as f64 * step;
             let index = pos as usize;
             let frac = (pos - index as f64) as f32;
-            mono(index) * (1.0 - frac) + mono((index + 1).min(frames - 1)) * frac
+            sample(index) * (1.0 - frac) + sample((index + 1).min(frames - 1)) * frac
         })
         .collect()
 }

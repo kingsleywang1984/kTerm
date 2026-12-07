@@ -652,7 +652,7 @@ fn publish_event(app: &AppHandle, event: &plugins::Event) {
     let (host, kterm) = (app.state::<PluginHost>(), app.state::<Kterm>());
     let snapshot = kterm.snapshot();
     let subscribers: Vec<_> = snapshot.found.iter().filter_map(|f| f.active().map(|m| (f, m))).filter(|(_, m)| m.subscribes(&event.topic)).collect();
-    if let Some(log) = app.try_state::<EventLog>().filter(|_| !event.topic.starts_with("card.")) {
+    if let Some(log) = app.try_state::<EventLog>().filter(|_| !event.topic.starts_with("card.") && !event.topic.starts_with("assistant.")) {
         let mut entry = serde_json::json!({ "kind": "event", "topic": event.topic, "terminal": event.terminal });
         if subscribers.iter().any(|(_, m)| m.log.contains(&event.topic)) {
             entry["data"] = serde_json::from_str(event.data.get()).unwrap_or_default();
@@ -660,19 +660,23 @@ fn publish_event(app: &AppHandle, event: &plugins::Event) {
         log.append(entry);
     }
     for (plugin, manifest) in subscribers {
+        if event.topic.starts_with("assistant.") {
+            host.deliver_to_running(&manifest.id, event);
+            continue;
+        }
         let (on_line, on_exit) = plugin_callbacks(app, manifest);
         let _ = host.deliver(manifest, &plugin.dir, event, on_line, on_exit);
     }
 }
 
 fn window_may_publish(topic: &str, data: &serde_json::Value) -> bool {
-    topic.starts_with("card.") || (topic == "agent.state" && data.get("state").is_some_and(serde_json::Value::is_null))
+    topic.starts_with("card.") || matches!(topic, "assistant.mode" | "assistant.reply") || (topic == "agent.state" && data.get("state").is_some_and(serde_json::Value::is_null))
 }
 
 #[tauri::command]
 fn publish(topic: String, data: serde_json::Value, terminal: u32, app: AppHandle) -> Result<(), String> {
     if !window_may_publish(&topic, &data) {
-        return Err("only card. topics and cleared agent.state can be published".into());
+        return Err("only card. topics, assistant.mode, assistant.reply and cleared agent.state can be published".into());
     }
     if let (Some(log), "card.open" | "card.close") = (app.try_state::<EventLog>(), topic.as_str()) {
         log.append(event_log::card_entry(&topic, terminal, &data));
@@ -961,6 +965,13 @@ mod tests {
         assert_eq!(levels.len(), 4);
         assert_eq!((levels["terminals.list"], levels["terminals.output"]), ("allow", "allow"));
         assert_eq!((levels["terminals.focus"], levels["terminals.open"]), ("ask", "allow"));
+    }
+
+    #[test]
+    fn window_may_publish_assistant_topics() {
+        assert!(window_may_publish("assistant.mode", &serde_json::json!({"active": true})));
+        assert!(window_may_publish("assistant.reply", &serde_json::json!({"turn": 1, "text": "hi", "done": false})));
+        assert!(!window_may_publish("assistant.other", &serde_json::json!({})));
     }
 
     #[test]

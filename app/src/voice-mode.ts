@@ -28,6 +28,7 @@ const FADE_SECONDS = 20;
 export class IdleTimer {
   private readonly fade: number;
   private streaming = false;
+  private speaking = false;
   private timers: ReturnType<typeof setTimeout>[] = [];
 
   constructor(
@@ -40,13 +41,18 @@ export class IdleTimer {
 
   activity(): void {
     this.stop();
-    if (this.streaming) return;
+    if (this.streaming || this.speaking) return;
     this.timers = [setTimeout(() => this.onFade(this.fade), (this.seconds - this.fade) * 1000), setTimeout(this.onExpire, this.seconds * 1000)];
   }
 
   reply(done: boolean): void {
     if (!done && this.streaming) return;
     this.streaming = !done;
+    this.activity();
+  }
+
+  speech(active: boolean): void {
+    this.speaking = active;
     this.activity();
   }
 
@@ -62,20 +68,23 @@ type Fog = { enter(): void; exit(): void; fade(seconds: number | undefined): voi
 export class VoiceSession {
   private idle: IdleTimer | undefined;
   private terminal: number | undefined;
+  private source: string | undefined;
 
   constructor(
     private readonly fog: Fog,
     private readonly send: (text: string) => void,
     private readonly restore: (terminal: number | undefined) => void,
+    private readonly onMode: (active: boolean) => void,
   ) {}
 
   get active(): boolean {
     return this.idle !== undefined;
   }
 
-  route(text: string, settings: StartupConfig["voice"], terminal: number | undefined): boolean {
+  route(text: string, settings: StartupConfig["voice"], terminal: number | undefined, source: string): boolean {
     if (!settings) return false;
     if (this.idle) {
+      this.source = source;
       if (isEnd(text, settings.endPhrases)) this.exit();
       else {
         this.idle.activity();
@@ -85,16 +94,22 @@ export class VoiceSession {
     }
     const rest = wake(text, [settings.name, ...settings.aliases]);
     if (rest === undefined) return false;
+    this.source = source;
     this.terminal = terminal;
     this.idle = new IdleTimer(settings.idleSeconds, (seconds) => this.fog.fade(seconds), () => this.exit());
     this.idle.activity();
     this.fog.enter();
+    this.onMode(true);
     if (rest) this.send(rest);
     return true;
   }
 
   reply(done: boolean): void {
     this.idle?.reply(done);
+  }
+
+  speech(active: boolean): void {
+    this.idle?.speech(active);
   }
 
   focus(): void {
@@ -105,11 +120,16 @@ export class VoiceSession {
     this.fog.render();
   }
 
+  exitFrom(source: string): void {
+    if (source === this.source) this.exit();
+  }
+
   exit(): boolean {
     if (!this.idle) return false;
     this.idle.stop();
     this.idle = undefined;
     this.fog.exit();
+    this.onMode(false);
     this.restore(this.terminal);
     return true;
   }

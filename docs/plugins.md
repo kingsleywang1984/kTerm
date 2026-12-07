@@ -4,7 +4,7 @@ kTerm keeps its core small (terminals, workspaces, diff review, worktrees). Opti
 
 | Plugin | What it does | Reference for |
 |---|---|---|
-| [`voice`](../plugins/voice) | Local speech-to-text into the active terminal | shortcuts, `insertText`, text status |
+| [`voice`](../plugins/voice) | Local speech-to-text into the active terminal, and spoken manager replies | shortcuts, `insertText`, text status, `speech`, assistant topics |
 | [`claude`](../plugins/claude) | Connects Claude Code to kTerm for the Claude plugins | agent bridge: startup check, setup, hook topics |
 | [`claude-usage`](../plugins/claude-usage) | Claude Code context and 5-hour/weekly usage in the status bar | events from terminals, per-terminal items, `requires` |
 | [`claude-attention`](../plugins/claude-attention) | Marks tabs whose Claude session waits for you | badges |
@@ -88,7 +88,7 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
 | `shortcuts` | `key` (see below) and the `command` name sent to the plugin when it is pressed. |
-| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `resume`, `card`, `assistant`, `terminals.read`, `terminals.control`. |
+| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `resume`, `card`, `assistant`, `speech`, `terminals.read`, `terminals.control`. |
 | `resume` | Executables the plugin may ask kTerm to run when restoring a session, optional: `["claude"]`. Needed for the `resume` capability; see [Session restore](#session-restore). |
 | `commands` | Commands users run as `kterm <id> <name>`, optional: `[{ "name", "description" }]`. Each is delivered as an `event` on topic `<id>.<name>` (terminal `0`, data `{}`); no need to list them in `events`. Ids that clash with built-in commands are rejected. |
 | `requires` | Ids of plugins this one needs, optional. `kterm plugins enable` enables them too; `disable` refuses while they are needed; a missing requirement is reported in the status bar. |
@@ -144,6 +144,7 @@ Plugin → kTerm (stdout):
 {"type":"call","id":1,"action":"terminals.output","args":{"terminal":7,"lines":50}}
 {"type":"card","id":"c1","terminal":7,"title":"api: Claude wants to run rm -rf build","detail":"…","actions":[{"id":"focus","label":"Go to terminal"}]}
 {"type":"assistantMessage","turn":"3","text":"Two are busy.","done":false}
+{"type":"speaking","active":true}
 {"type":"log","entry":{"kind":"turn","role":"user","text":"…"}}
 ```
 
@@ -159,6 +160,7 @@ Plugin → kTerm (stdout):
 - `call` (needs the capability of its action): see [Calls](#calls).
 - `card` (needs `card`): see [Cards](#cards).
 - `assistantMessage` (needs `assistant`) and `userMessage`: see [Assistant](#assistant).
+- `speaking` (needs `speech`): `active` is `true` when the plugin starts playing a spoken reply and `false` when playback ends or stops. Voice conversation does not time out while it is `true`.
 - `log` (needs `assistant`): `entry`, a JSON object, is appended to the [event log](#event-log). It is never forwarded to the window.
 
 Unknown message types and fields are ignored on both sides, so new ones can be added without breaking existing plugins. Messages for undeclared capabilities are dropped. Write diagnostics to stderr, not stdout.
@@ -177,7 +179,7 @@ Topics are shared: one registration feeds every plugin that subscribes. Name too
 
 A program started inside tmux, screen or ssh keeps the environment of the terminal where that session began, so its events may reach the wrong terminal. Events are not available on Windows yet.
 
-Topics starting with `agent.` or `card.` are reserved for kTerm: a program or plugin cannot send them through `KTERM_SEND`.
+Topics starting with `agent.`, `assistant.` or `card.` are reserved for kTerm: a program or plugin cannot send them through `KTERM_SEND`.
 
 ### Calls
 
@@ -255,13 +257,20 @@ A plugin with `assistant` is the user's conversation partner. Only one enabled p
 - The user's text arrives as `{"type":"userMessage","text":"…"}`.
 - The plugin streams its reply as `{"type":"assistantMessage","turn":"3","text":"…","done":false}`: chunks of the same `turn` join into one message, `done: true` ends it. Plain text, backtick spans shown as code.
 
-While a plugin is inserting text (`insertText`, e.g. dictation), an utterance that starts with the assistant's name or an alias, not followed by an ASCII letter or digit (so "KT, …", "KT帮我…" and "KT" alone wake, "KTV" does not), enters voice conversation: a fog over the terminals shows the same transcript, and every inserted utterance is sent as a `userMessage` instead of reaching a terminal (the rest of the waking utterance, if any, is the first one). It ends when an utterance is exactly one of the end phrases (case and edge punctuation ignored), after the idle time with no utterance (counted from the last utterance or finished reply, paused while a reply streams; the fog fades during the last 20 seconds, or the last half of a shorter idle time), if the holder exits, or on `Esc`. While the fog is up it holds keyboard focus (unless a text field has it), so typed keys never reach a terminal; typing to the assistant goes through `⌘K`. Leaving activates the terminal that was active on entry if it still exists, without taking focus from a text field. Typed keys are never routed. The holder's entry in `config.json` sets it, every key optional:
+While a plugin is inserting text (`insertText`, e.g. dictation), an utterance that starts with the assistant's name or an alias, not followed by an ASCII letter or digit (so "KT, …", "KT帮我…" and "KT" alone wake, "KTV" does not), enters voice conversation: a fog over the whole window shows the same transcript, and every inserted utterance is sent as a `userMessage` instead of reaching a terminal (the rest of the waking utterance, if any, is the first one). It ends when an utterance is exactly one of the end phrases (case and edge punctuation ignored), after the idle time with no utterance (counted from the last utterance or finished reply, paused while a reply streams or is being spoken; the fog fades during the last 20 seconds, or the last half of a shorter idle time), if the holder exits, or on `Esc`. While the fog is up it holds keyboard focus (unless a text field has it), so typed keys never reach a terminal; typing to the assistant goes through `⌘K`. Leaving activates the terminal that was active on entry if it still exists, without taking focus from a text field. Typed keys are never routed. The holder's entry in `config.json` sets it, every key optional:
 
 ```json
 "voice": { "name": "KT", "aliases": [], "endPhrases": ["thanks", "thank you", "谢谢"], "idleSeconds": 180 }
 ```
 
 `idleSeconds` is between 10 and 86400.
+
+kTerm publishes the conversation as events (reserved topics), so a plugin can speak or show it elsewhere by subscribing in `events`. They are delivered only to plugins that are already running; they never start one.
+
+| Topic | Data |
+|---|---|
+| `assistant.mode` | `{active}`, when voice conversation starts (`true`) or ends (`false`) |
+| `assistant.reply` | `{turn, text, done}`: the assistant's reply as it streams; `text` is the new chunk only (a delta), `done: true` ends the turn |
 
 ### Event log
 
