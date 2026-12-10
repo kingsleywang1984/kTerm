@@ -3,22 +3,22 @@ import { TabStore, diffTargetFor, pinRefresh, statusParts, tabTitle } from "./ta
 
 describe("tabTitle", () => {
   test("title prefers manual name", () => {
-    expect(tabTitle({ id: 1, manualTitle: "api", cwd: "/r/x-2540" })).toBe("api");
+    expect(tabTitle({ id: 1, key: "k", manualTitle: "api", cwd: "/r/x-2540" })).toBe("api");
   });
   test("manual name beats the program title", () => {
-    expect(tabTitle({ id: 1, manualTitle: "api", programTitle: "✳ Fix login" })).toBe("api");
+    expect(tabTitle({ id: 1, key: "k", manualTitle: "api", programTitle: "✳ Fix login" })).toBe("api");
   });
   test("program title beats the cwd basename", () => {
-    expect(tabTitle({ id: 1, programTitle: "✳ Fix login", cwd: "/r/my-app" })).toBe("✳ Fix login");
+    expect(tabTitle({ id: 1, key: "k", programTitle: "✳ Fix login", cwd: "/r/my-app" })).toBe("✳ Fix login");
   });
   test("blank program title is ignored", () => {
-    expect(tabTitle({ id: 1, programTitle: "  ", cwd: "/r/my-app" })).toBe("my-app");
+    expect(tabTitle({ id: 1, key: "k", programTitle: "  ", cwd: "/r/my-app" })).toBe("my-app");
   });
   test("title falls back to cwd basename", () => {
-    expect(tabTitle({ id: 1, cwd: "/r/my-app-1234" })).toBe("my-app-1234");
+    expect(tabTitle({ id: 1, key: "k", cwd: "/r/my-app-1234" })).toBe("my-app-1234");
   });
   test("title falls back to Terminal id", () => {
-    expect(tabTitle({ id: 3 })).toBe("Terminal 3");
+    expect(tabTitle({ id: 3, key: "k" })).toBe("Terminal 3");
   });
 });
 
@@ -49,26 +49,26 @@ describe("pinned diff target", () => {
   const pin = { target: { kind: "workTree" as const, dir: "/r/app-temp-2" }, label: "temp-2" };
 
   test("diff target prefers the pin", () => {
-    expect(diffTargetFor({ id: 1, cwd: "/r/app", repoRoot: "/r/app", pin })).toEqual(pin.target);
+    expect(diffTargetFor({ id: 1, key: "k", cwd: "/r/app", repoRoot: "/r/app", pin })).toEqual(pin.target);
   });
 
   test("diff target follows cwd inside a repo when not pinned", () => {
-    expect(diffTargetFor({ id: 1, cwd: "/r/app/src", repoRoot: "/r/app" })).toEqual({ kind: "workTree", dir: "/r/app/src" });
+    expect(diffTargetFor({ id: 1, key: "k", cwd: "/r/app/src", repoRoot: "/r/app" })).toEqual({ kind: "workTree", dir: "/r/app/src" });
   });
 
   test("diff target is undefined outside a repo", () => {
-    expect(diffTargetFor({ id: 1, cwd: "/tmp" })).toBeUndefined();
+    expect(diffTargetFor({ id: 1, key: "k", cwd: "/tmp" })).toBeUndefined();
   });
 });
 
 describe("statusParts", () => {
   test("shows path with home shortened and branch", () => {
-    expect(statusParts({ id: 1, cwd: "/Users/k/repo", branch: "temp" }, "/Users/k")).toEqual(["~/repo", "⎇ temp"]);
+    expect(statusParts({ id: 1, key: "k", cwd: "/Users/k/repo", branch: "temp" }, "/Users/k")).toEqual(["~/repo", "⎇ temp"]);
   });
 
   test("shows the pinned worktree and its branch", () => {
     const pin = { target: { kind: "workTree" as const, dir: "/r/app-2" }, label: "temp-2" };
-    expect(statusParts({ id: 1, cwd: "/r/app", branch: "temp", pin, pinnedBranch: "temp-3" }, "/Users/k")).toEqual([
+    expect(statusParts({ id: 1, key: "k", cwd: "/r/app", branch: "temp", pin, pinnedBranch: "temp-3" }, "/Users/k")).toEqual([
       "/r/app",
       "⎇ temp",
       "📌 /r/app-2 ⎇ temp-3",
@@ -76,13 +76,13 @@ describe("statusParts", () => {
   });
 
   test("is empty before the location is known", () => {
-    expect(statusParts({ id: 1 }, "/Users/k")).toEqual([]);
+    expect(statusParts({ id: 1, key: "k" }, "/Users/k")).toEqual([]);
   });
 });
 
 describe("statusParts without home", () => {
   test("keeps absolute paths when home is unknown", () => {
-    expect(statusParts({ id: 1, cwd: "/Users/k/repo" }, "")).toEqual(["/Users/k/repo"]);
+    expect(statusParts({ id: 1, key: "k", cwd: "/Users/k/repo" }, "")).toEqual(["/Users/k/repo"]);
   });
 });
 

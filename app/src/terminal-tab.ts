@@ -89,6 +89,10 @@ export class TerminalTab {
     this.term.focus();
   }
 
+  get bracketedPaste(): boolean {
+    return this.term.modes.bracketedPasteMode;
+  }
+
   recentLines(n: number): string {
     const buffer = this.term.buffer.active;
     let end = buffer.length;

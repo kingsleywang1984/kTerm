@@ -95,12 +95,26 @@ test("idle_timer_pauses_while_speaking_after_the_reply_is_done", () => {
   vi.useRealTimers();
 });
 
+test("idle_timer_pauses_while_a_confirmation_is_pending", () => {
+  vi.useFakeTimers();
+  let expired = 0;
+  const idle = new IdleTimer(60, () => {}, () => expired++);
+  idle.activity();
+  idle.confirmation(true);
+  vi.advanceTimersByTime(120_000);
+  expect(expired).toBe(0);
+  idle.confirmation(false);
+  vi.advanceTimersByTime(60_000);
+  expect(expired).toBe(1);
+  vi.useRealTimers();
+});
+
 test("voice_session_routes_dictation_from_the_name_to_the_end_phrase", () => {
   const sent: string[] = [];
   const restored: (number | undefined)[] = [];
   const fog = { enter: vi.fn(), exit: vi.fn(), fade: vi.fn(), focus: vi.fn(), render: vi.fn() };
-  const session = new VoiceSession(fog, (text) => sent.push(text), (terminal) => restored.push(terminal), () => {});
-  const settings = { name: "KT", aliases: [], endPhrases: ["thanks"], idleSeconds: 60 };
+  const session = new VoiceSession(fog, (text) => sent.push(text), (terminal) => restored.push(terminal), () => {}, () => undefined, () => true);
+  const settings = { name: "KT", aliases: [], endPhrases: ["thanks"], confirmPhrases: ["confirm"], cancelPhrases: ["cancel"], idleSeconds: 60 };
   expect(session.route("KT, hi", null, 1, "voice")).toBe(false);
   expect(session.route("hello KT", settings, 1, "voice")).toBe(false);
   expect(session.route("KT, hi", settings, 1, "voice")).toBe(true);
@@ -112,4 +126,26 @@ test("voice_session_routes_dictation_from_the_name_to_the_end_phrase", () => {
   expect(sent).toEqual(["hi", "ls"]);
   expect(restored).toEqual([1]);
   expect([fog.enter.mock.calls.length, fog.exit.mock.calls.length]).toEqual([1, 1]);
+});
+
+test("confirm_phrase_answers_the_pending_confirmation_and_is_not_sent", () => {
+  const sent: string[] = [];
+  let answer: ((ok: boolean) => void) | undefined;
+  const fog = { enter: vi.fn(), exit: vi.fn(), fade: vi.fn(), focus: vi.fn(), render: vi.fn() };
+  let settled = true;
+  const session = new VoiceSession(fog, (text) => sent.push(text), () => {}, () => {}, () => answer, () => settled);
+  const settings = { name: "KT", aliases: [], endPhrases: ["thanks", "no"], confirmPhrases: ["确认", "yes"], cancelPhrases: ["取消", "no"], idleSeconds: 60 };
+  session.route("KT", settings, 1, "voice");
+  expect(session.route("确认", settings, 1, "voice")).toBe(true);
+  answer = vi.fn();
+  expect(session.route("确认。", settings, 1, "voice")).toBe(true);
+  expect(session.route("取消", settings, 1, "voice")).toBe(true);
+  expect(session.route("No!", settings, 1, "voice")).toBe(true);
+  expect(session.route("ls", settings, 1, "voice")).toBe(true);
+  settled = false;
+  expect(session.route("No!", settings, 1, "voice")).toBe(true);
+  expect(answer).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(answer).mock.calls).toEqual([[true], [false], [false]]);
+  expect(sent).toEqual(["确认", "ls", "No!"]);
+  expect(session.active).toBe(true);
 });

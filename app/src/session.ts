@@ -38,7 +38,7 @@ export class ResumeMap {
   }
 }
 
-export function snapshot(workspaces: { name?: string; tabs: { id: number; title?: string }[] }[], map: ResumeMap, active: ReadonlySet<string>): SavedSession {
+export function snapshot(workspaces: { name?: string; tabs: { id: number; key: string; title?: string }[] }[], map: ResumeMap, active: ReadonlySet<string>): SavedSession {
   return {
     version: 1,
     workspaces: workspaces
@@ -46,7 +46,7 @@ export function snapshot(workspaces: { name?: string; tabs: { id: number; title?
         name: ws.name ?? null,
         tabs: ws.tabs.flatMap((tab) => {
           const entry = map.latest(tab.id, active);
-          return entry ? [{ plugin: entry.plugin, cwd: entry.cwd, command: entry.command, title: tab.title ?? null }] : [];
+          return entry ? [{ plugin: entry.plugin, cwd: entry.cwd, command: entry.command, title: tab.title ?? null, key: tab.key }] : [];
         }),
       }))
       .filter((ws) => ws.tabs.length > 0),

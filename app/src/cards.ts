@@ -57,7 +57,11 @@ export class CardQueue {
   }
 
   confirmPending(plugin: string): boolean {
-    return this.cards.some((c) => c.confirm && c.plugin === plugin);
+    return this.confirmation(plugin) !== undefined;
+  }
+
+  confirmation(plugin: string): Card | undefined {
+    return this.cards.find((c) => c.confirm && c.plugin === plugin);
   }
 
   find(plugin: string, id: string): Card | undefined {
@@ -113,6 +117,10 @@ export class CardView {
     this.el.addEventListener("mousedown", (e) => e.preventDefault());
     this.more.className = "more";
     parent.appendChild(this.el);
+  }
+
+  get settled(): boolean {
+    return Date.now() - this.shownAt >= CLICK_DELAY_MS;
   }
 
   get shown(): Card[] {
@@ -180,7 +188,7 @@ export class CardView {
       button.tabIndex = -1;
       button.textContent = action.label;
       button.classList.toggle("primary", action.primary === true);
-      button.addEventListener("click", () => Date.now() - this.shownAt >= CLICK_DELAY_MS && this.onAction(card, action.id));
+      button.addEventListener("click", () => this.settled && this.onAction(card, action.id));
       buttons.append(button);
     }
     el.append(buttons);

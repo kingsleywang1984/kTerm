@@ -88,7 +88,7 @@ Repo plugins are built and copied into `kTerm.app/Contents/Resources/plugins/<id
 | `command` | Executable path relative to the plugin folder. Absolute paths and `..` are rejected. |
 | `args` | Extra arguments, optional. |
 | `shortcuts` | `key` (see below) and the `command` name sent to the plugin when it is pressed. |
-| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `resume`, `card`, `assistant`, `speech`, `terminals.read`, `terminals.control`. |
+| `capabilities` | What the plugin may ask kTerm to do: `status`, `notice`, `insertText`, `badge`, `agentState`, `resume`, `card`, `assistant`, `speech`, `terminals.read`, `terminals.control`, `terminals.destroy`. |
 | `resume` | Executables the plugin may ask kTerm to run when restoring a session, optional: `["claude"]`. Needed for the `resume` capability; see [Session restore](#session-restore). |
 | `commands` | Commands users run as `kterm <id> <name>`, optional: `[{ "name", "description" }]`. Each is delivered as an `event` on topic `<id>.<name>` (terminal `0`, data `{}`); no need to list them in `events`. Ids that clash with built-in commands are rejected. |
 | `requires` | Ids of plugins this one needs, optional. `kterm plugins enable` enables them too; `disable` refuses while they are needed; a missing requirement is reported in the status bar. |
@@ -117,6 +117,7 @@ kTerm → plugin (stdin):
 {"type":"event","topic":"claude.statusline","terminal":7,"data":{}}
 {"type":"terminalClosed","terminal":7}
 {"type":"result","id":1,"ok":true,"value":[],"outcome":"allowed"}
+{"type":"pending","id":2}
 {"type":"cardAction","id":"c1","action":"focus"}
 {"type":"userMessage","text":"what is everyone doing?"}
 ```
@@ -127,6 +128,7 @@ kTerm → plugin (stdin):
 - `event`: a program in terminal `terminal` sent JSON `data` on a topic listed in `events`. If the plugin was not running, it is started first.
 - `terminalClosed`: terminal `terminal` was closed. Sent to running plugins; forget anything kept for it.
 - `result`: the answer to a `call` (see [Calls](#calls)).
+- `pending`: a `call` is waiting for the user's confirmation; its `result` follows when the user answers (see [Calls](#calls)).
 - `cardAction`: the user pressed an action on the plugin's [card](#cards).
 - `userMessage`: the user sent text to the [assistant](#assistant) (only for the plugin that holds it).
 - stdin closed (EOF): kTerm is quitting. Exit promptly; kTerm kills plugins that are still running after 2 seconds.
@@ -142,6 +144,7 @@ Plugin → kTerm (stdout):
 {"type":"resume","terminal":7,"cwd":"/work/api","command":["claude","--resume","<id>"]}
 {"type":"agentState","terminal":7,"agent":"claude","state":"waiting","detail":"Claude needs your permission to use Bash"}
 {"type":"call","id":1,"action":"terminals.output","args":{"terminal":7,"lines":50}}
+{"type":"call","id":2,"action":"terminals.send","args":{"terminal":7,"text":"run the tests"},"direct":true}
 {"type":"card","id":"c1","terminal":7,"title":"api: Claude wants to run rm -rf build","detail":"…","actions":[{"id":"focus","label":"Go to terminal"}]}
 {"type":"assistantMessage","turn":"3","text":"Two are busy.","done":false}
 {"type":"speaking","active":true}
@@ -193,22 +196,30 @@ A plugin with `terminals.read` or `terminals.control` can ask kTerm about its te
 
 | Action | Needs | Args | Value |
 |---|---|---|---|
-| `terminals.list` | `terminals.read` | none | every terminal with its workspace, title, cwd, branch, agent state, `active` and `looking` (it is active and the window is focused) |
+| `terminals.list` | `terminals.read` | none | every terminal with its workspace, title, cwd, branch, agent state, `key` (a stable id saved and restored with the session; plain shells get a new one on each launch), `active` and `looking` (it is active, the window is focused and the voice fog is not up) |
 | `terminals.output` | `terminals.read` | `terminal`, `lines` (default 50, at most 200) | the last lines of the terminal's screen and scrollback as plain text |
 | `terminals.focus` | `terminals.control` | `terminal` | switches to the terminal |
 | `terminals.open` | `terminals.control` | `cwd` (absolute path, optional), `workspace` (optional) | the new terminal's id |
+| `terminals.send` | `terminals.control` | `terminal`, `text` | types the text into the terminal and submits it; returns `{terminal, key}` |
+| `terminals.interrupt` | `terminals.control` | `terminal` | sends Ctrl-C to the terminal |
+| `terminals.run` | `terminals.control` | `command` (one line), `cwd` (absolute path, optional), `workspace` (optional) | opens a new terminal, runs the command in it and returns the new terminal's `{terminal, key}` |
+| `terminals.close` | `terminals.destroy` | `terminal` | closes the terminal |
 
-`terminals.focus` and `terminals.open` fail with `user is typing` while the user typed in a terminal in the last few seconds, while a text field (such as the `⌘K` bar) has focus, or while a diff view or the git panel is open.
+`text` and `command` are rejected if they contain control characters (including DEL and U+0080–U+009F); `text` may contain newlines and tabs, but such `text` is rejected when the terminal has no bracketed paste. A `cwd` that is not an absolute path is rejected. A call on an unknown terminal or workspace fails before any confirmation is shown.
+
+`terminals.send` fails with `user is typing in that terminal` while the user typed in the target terminal in the last few seconds, checked before the card and again right before writing; text the user left on the input line earlier is still submitted with it.
+
+`terminals.focus`, `terminals.open` and `terminals.run` fail with `user is typing` while the user typed in a terminal in the last few seconds, while a text field (such as the `⌘K` bar) has focus, or while a diff view or the git panel is open.
 
 Calls for an undeclared capability or an unknown action are dropped without a `result`.
 
-Each action has a permission level, `allow` (run it), `ask` (show a confirmation card with the action and its normalized arguments, then run it if the user confirms) or `deny`. All four default to `allow`. Override them in the plugin's entry in `config.json`:
+Each action has a permission level, `allow` (run it), `direct` (run it when the `call` line carries `"direct": true`, comes from the plugin holding `assistant` and, for a call on a terminal, that terminal runs a coding agent (it has `agent` in `terminals.list`); otherwise `ask`, so a plain shell always asks), `ask` (show a confirmation card with the action and its normalized arguments, then run it if the user confirms) or `deny`. `terminals.list`, `terminals.output`, `terminals.focus` and `terminals.open` default to `allow`; `terminals.send` and `terminals.interrupt` default to `direct`; `terminals.run` and `terminals.close` default to `ask`. An action is never above its maximum: `terminals.close` is never `allow` or `direct`, a configured `allow` or `direct` is treated as `ask`. The `direct` flag is for calls that carry out something the user just asked for. A confirmation card describes the action from its literal arguments, naming the terminal by workspace, tab title and tab position (`api / zsh (tab 2)`) and showing both `cwd` and `workspace` when both are given. Override them in the plugin's entry in `config.json`:
 
 ```json
 { "plugins": { "manager": { "enabled": true, "permissions": { "terminals.output": "ask", "terminals.open": "deny" } } } }
 ```
 
-Confirmation cards are shown even while the window is unfocused or the user is typing, and wait until answered. A plugin can have one pending confirmation; another `ask` call meanwhile is denied. `outcome` is `allowed`, `confirmed`, `cancelled`, `denied` or `error`.
+Confirmation cards are shown even while the window is unfocused or the user is typing, and wait until answered, however long that takes. When the card appears, kTerm sends the plugin `{"type":"pending","id":N}` with the call's id; the `result` for that id follows once the user answers. A plugin can have one pending confirmation; another `ask` call meanwhile is denied. `outcome` is `allowed`, `confirmed`, `cancelled`, `denied` or `error`.
 
 ### Session restore
 
@@ -257,10 +268,12 @@ A plugin with `assistant` is the user's conversation partner. Only one enabled p
 - The user's text arrives as `{"type":"userMessage","text":"…"}`.
 - The plugin streams its reply as `{"type":"assistantMessage","turn":"3","text":"…","done":false}`: chunks of the same `turn` join into one message, `done: true` ends it. Plain text, backtick spans shown as code.
 
-While a plugin is inserting text (`insertText`, e.g. dictation), an utterance that starts with the assistant's name or an alias, not followed by an ASCII letter or digit (so "KT, …", "KT帮我…" and "KT" alone wake, "KTV" does not), enters voice conversation: a fog over the whole window shows the same transcript, and every inserted utterance is sent as a `userMessage` instead of reaching a terminal (the rest of the waking utterance, if any, is the first one). It ends when an utterance is exactly one of the end phrases (case and edge punctuation ignored), after the idle time with no utterance (counted from the last utterance or finished reply, paused while a reply streams or is being spoken; the fog fades during the last 20 seconds, or the last half of a shorter idle time), if the holder exits, or on `Esc`. While the fog is up it holds keyboard focus (unless a text field has it), so typed keys never reach a terminal; typing to the assistant goes through `⌘K`. Leaving activates the terminal that was active on entry if it still exists, without taking focus from a text field. Typed keys are never routed. The holder's entry in `config.json` sets it, every key optional:
+While a plugin is inserting text (`insertText`, e.g. dictation), an utterance that starts with the assistant's name or an alias, not followed by an ASCII letter or digit (so "KT, …", "KT帮我…" and "KT" alone wake, "KTV" does not), enters voice conversation: a fog over the whole window shows the same transcript, and every inserted utterance is sent as a `userMessage` instead of reaching a terminal (the rest of the waking utterance, if any, is the first one). It ends when an utterance is exactly one of the end phrases (case and edge punctuation ignored), after the idle time with no utterance (counted from the last utterance or finished reply, paused while a reply streams or is being spoken; the fog fades during the last 20 seconds, or the last half of a shorter idle time), if the holder exits, or on `Esc`. While the fog is up it holds keyboard focus (unless a text field has it), so typed keys never reach a terminal; typing to the assistant goes through `⌘K`. Leaving activates the terminal that was active on entry if it still exists, without taking focus from a text field. Typed keys are never routed.
+
+While the fog is up and a confirmation from the assistant holder is pending, an utterance that is exactly one of the confirm phrases confirms it and one of the cancel phrases cancels it (matched like end phrases, and taking precedence over them; such utterances never reach the assistant), except within half a second of the cards changing, when the utterance goes to the assistant as text; while the fog itself has focus (not a text field or a button), `Enter` confirms and `Esc` cancels, ignoring held keys and keys pressed within half a second of the cards changing (in a text field they act as usual); `Esc` leaves the mode only when nothing is pending. The idle timer is paused while the confirmation is pending. Confirmations from other plugins are answered by clicking. The holder's entry in `config.json` sets it, every key optional:
 
 ```json
-"voice": { "name": "KT", "aliases": [], "endPhrases": ["thanks", "thank you", "谢谢"], "idleSeconds": 180 }
+"voice": { "name": "KT", "aliases": [], "endPhrases": ["thanks", "thank you", "谢谢"], "confirmPhrases": ["确认", "confirm", "yes"], "cancelPhrases": ["取消", "cancel", "no"], "idleSeconds": 180 }
 ```
 
 `idleSeconds` is between 10 and 86400.

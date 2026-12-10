@@ -25,6 +25,10 @@ export class FogView {
     parent.append(this.root);
   }
 
+  get focused(): boolean {
+    return document.activeElement === this.root;
+  }
+
   fade(seconds: number | undefined): void {
     this.root.classList.toggle("fading", seconds !== undefined);
     this.root.style.transitionDuration = seconds === undefined ? "" : `${seconds}s`;

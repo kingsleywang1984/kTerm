@@ -10,8 +10,8 @@ test("snapshot_keeps_only_resumable_tabs_in_order_with_manual_names", () => {
   map.report("claude", 1, claude("a"), 2);
   const session = snapshot(
     [
-      { name: "api", tabs: [{ id: 1, title: "one" }, { id: 2, title: "shell" }, { id: 3 }] },
-      { tabs: [{ id: 4, title: "plain" }] },
+      { name: "api", tabs: [{ id: 1, key: "a", title: "one" }, { id: 2, key: "b", title: "shell" }, { id: 3, key: "c" }] },
+      { tabs: [{ id: 4, key: "d", title: "plain" }] },
     ],
     map,
     active,
@@ -22,8 +22,8 @@ test("snapshot_keeps_only_resumable_tabs_in_order_with_manual_names", () => {
       {
         name: "api",
         tabs: [
-          { plugin: "claude", cwd: "/repo", command: ["claude", "--resume", "a"], title: "one" },
-          { plugin: "claude", cwd: "/repo", command: ["claude", "--resume", "c"], title: null },
+          { plugin: "claude", cwd: "/repo", command: ["claude", "--resume", "a"], title: "one", key: "a" },
+          { plugin: "claude", cwd: "/repo", command: ["claude", "--resume", "c"], title: null, key: "c" },
         ],
       },
     ],

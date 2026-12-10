@@ -43,7 +43,7 @@ kterm plugins disable voice
 | [claude](plugins/claude) | Connects Claude Code to kTerm (used by the Claude plugins below) |
 | [claude-usage](plugins/claude-usage) | Claude Code session context and 5-hour/weekly usage in the status bar |
 | [claude-attention](plugins/claude-attention) | Marks tabs whose Claude session waits for you (amber for permission requests) |
-| [manager](plugins/manager) | An agent (via ACP, Claude in v1) that watches your terminals and shows a card when one needs you; ask it anything with `⌘K` |
+| [manager](plugins/manager) | An agent (via ACP, Claude in v1) that watches your terminals and shows a card when one needs you; ask it anything with `⌘K`, or have it message, interrupt, open or close terminals (it asks you to confirm unless you told it to) |
 
 To use, install, write or contribute a plugin, see [docs/plugins.md](docs/plugins.md).
 

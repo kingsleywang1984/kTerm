@@ -25,7 +25,7 @@ import { Sidebar } from "./sidebar";
 import { AssistantView, Transcript } from "./assistant";
 import { Badges } from "./badges";
 import { Card, CardQueue, CardView, ClosedCards, parseCard } from "./cards";
-import { AgentState, CallHost, Permissions, handleCall, levelFor, terminalInfos } from "./plugin-calls";
+import { AgentState, CallHost, Permissions, handleCall, levelFor, lookingAt, terminalInfos } from "./plugin-calls";
 import { PluginStatus, StatusBar, StatusItem } from "./status-bar";
 import { TabBar } from "./tab-bar";
 import { Pin, TabInfo, diffTargetFor, pinRefresh, tabTitle } from "./tabs";
@@ -40,6 +40,7 @@ import { FogView } from "./fog";
 
 const LOCATION_POLL_MS = 3000;
 const RESUME_CONFIRM_MS = 120_000;
+const SUBMIT_DELAY_MS = 80;
 
 const store = new WorkspaceStore();
 const terminals = new Map<number, TerminalTab>();
@@ -97,7 +98,7 @@ const assistantView = new AssistantView(
   focusTerminal,
   () => voiceSession.render(),
 );
-const voiceSession = new VoiceSession(fog, (text) => assistantView.say(text), (id) => (id !== undefined && terminals.has(id) ? activateTerminal(id) : render()), (active) => publish("assistant.mode", { active }, 0).catch(() => {}));
+const voiceSession = new VoiceSession(fog, (text) => assistantView.say(text), (id) => (id !== undefined && terminals.has(id) ? activateTerminal(id) : render()), onVoiceMode, pendingAnswer, () => cardView.settled);
 
 function visible(): TerminalTab | undefined {
   return visibleId === undefined ? undefined : terminals.get(visibleId);
@@ -105,7 +106,7 @@ function visible(): TerminalTab | undefined {
 
 function saveSnapshot(): void {
   if (resume.empty && savedSnapshot === emptySnapshot) return;
-  const workspaces = store.all().map((ws) => ({ name: ws.name, tabs: ws.tabs.list().map((t) => ({ id: t.id, title: t.manualTitle || undefined })) }));
+  const workspaces = store.all().map((ws) => ({ name: ws.name, tabs: ws.tabs.list().map((t) => ({ id: t.id, key: t.key, title: t.manualTitle || undefined })) }));
   const next = snapshot(workspaces, resume, new Set(pluginManifests.keys()));
   const json = JSON.stringify(next);
   if (json === savedSnapshot) return;
@@ -121,11 +122,11 @@ function addWorkspace(name?: string): Workspace {
   return ws;
 }
 
-async function newWorkspace(cwd?: string): Promise<TerminalTab> {
-  return newTerminal(addWorkspace().id, cwd);
+async function newWorkspace(cwd?: string, command?: string): Promise<TerminalTab> {
+  return newTerminal(addWorkspace().id, cwd, undefined, command);
 }
 
-async function newTerminal(workspaceId: number, cwd?: string, saved?: SavedTab): Promise<TerminalTab> {
+async function newTerminal(workspaceId: number, cwd?: string, saved?: SavedTab, command = saved && commandLine(saved.command)): Promise<TerminalTab> {
   const info = store.addTerminal(workspaceId);
   const terminal = new TerminalTab(info.id, container);
   terminal.onTitle = (title) => {
@@ -134,14 +135,21 @@ async function newTerminal(workspaceId: number, cwd?: string, saved?: SavedTab):
   };
   if (saved) {
     info.manualTitle = saved.title ?? undefined;
+    info.key = saved.key ?? info.key;
     resume.restored(info.id, saved);
   }
   terminal.onInput = renderCards;
   terminals.set(info.id, terminal);
   render();
-  const armFallback = saved ? onFirstOutput(terminal, () => ptyWrite(info.id, `${commandLine(saved.command)}\r`).catch(() => {})) : undefined;
+  let armFallback: (() => void) | undefined;
+  const written =
+    command === undefined
+      ? undefined
+      : new Promise<void>((resolve, reject) => (armFallback = onFirstOutput(terminal, () => ptyWrite(info.id, `${command}\r`).then(resolve, reject))));
+  written?.catch(() => {});
   await terminal.start(cwd);
   armFallback?.();
+  await written;
   return terminal;
 }
 
@@ -236,20 +244,21 @@ function onPluginMessage(id: string, line: string): void {
   }
 }
 
-function typingLeft(): number {
-  return TYPING_MS - (Date.now() - (visible()?.lastInput ?? 0));
+function typingLeft(tab: TerminalTab | undefined): number {
+  return TYPING_MS - (Date.now() - (tab?.lastInput ?? 0));
 }
 
 function typingRecently(): boolean {
-  return typingLeft() > 0;
+  return typingLeft(visible()) > 0;
 }
 
 function renderCards(): void {
   clearTimeout(cardTimer);
+  voiceSession.confirmation(assistantId !== undefined && cards.confirmPending(assistantId));
   if (cards.empty && !cardView.shown.length) return;
   const focused = document.hasFocus();
-  const left = typingLeft();
-  cardView.show(cards.visible({ focused, looking: focused ? visibleId : undefined, typingRecently: left > 0, terminals: new Set(terminals.keys()) }));
+  const left = typingLeft(visible());
+  cardView.show(cards.visible({ focused, looking: lookingAt(visibleId, { focused, fog: voiceSession.active }), typingRecently: left > 0, terminals: new Set(terminals.keys()) }));
   cards.reveal(cardView.shown);
   if (left > 0 && !cards.empty) cardTimer = setTimeout(renderCards, left);
 }
@@ -260,6 +269,16 @@ function cardLocation(card: Card): string {
   const ws = store.workspaceOf(card.terminal);
   const tab = ws?.tabs.get(card.terminal);
   return ws && tab ? `${workspaceName(ws)} · ${tabTitle(tab)}` : name;
+}
+
+function onVoiceMode(active: boolean): void {
+  publish("assistant.mode", { active }, 0).catch(() => {});
+  renderCards();
+}
+
+function pendingAnswer(): ((ok: boolean) => void) | undefined {
+  const card = assistantId === undefined ? undefined : cards.confirmation(assistantId);
+  return card && ((ok) => closeCard(card, ok ? "confirmed" : "cancelled"));
 }
 
 function openCard(card: Card): void {
@@ -295,40 +314,68 @@ function onCardMessage(plugin: string, message: Record<string, unknown>): void {
   if (card && !existing && (card.terminal === undefined || terminals.has(card.terminal))) openCard(card);
 }
 
+async function openTerminal(cwd?: string, workspace?: number, command?: string): Promise<TerminalTab> {
+  if (workspace !== undefined && !store.get(workspace)) throw new Error("no such workspace");
+  return workspace === undefined ? newWorkspace(cwd, command) : newTerminal(workspace, cwd, undefined, command);
+}
+
+async function withTerminal(terminal: number, act: (tab: TerminalTab) => unknown): Promise<boolean> {
+  const tab = terminals.get(terminal);
+  if (!tab) return false;
+  await act(tab);
+  return true;
+}
+
 function callHost(plugin: string): CallHost {
   return {
     level: (action) => levelFor(permissions, plugin, action),
-    list: () => terminalInfos(store.all(), store.activeTerminal()?.id, document.hasFocus(), agentStates),
+    list: () => {
+      const active = store.activeTerminal()?.id;
+      return terminalInfos(store.all(), active, lookingAt(active, { focused: document.hasFocus(), fog: voiceSession.active }), agentStates);
+    },
     output: (terminal, lines) => terminals.get(terminal)?.recentLines(lines),
     focus: (terminal) => {
       if (!terminals.has(terminal)) return false;
       activateTerminal(terminal);
       return true;
     },
-    open: async (cwd, workspace) => {
-      if (workspace !== undefined && !store.get(workspace)) throw new Error("no such workspace");
-      return (await (workspace === undefined ? newWorkspace(cwd) : newTerminal(workspace, cwd))).id;
-    },
+    open: async (cwd, workspace) => (await openTerminal(cwd, workspace)).id,
+    send: (terminal, text) =>
+      withTerminal(terminal, async (tab) => {
+        await ptyWrite(terminal, tab.bracketedPaste ? `\x1b[200~${text}\x1b[201~` : text);
+        await new Promise((resolve) => setTimeout(resolve, SUBMIT_DELAY_MS));
+        await ptyWrite(terminal, "\r");
+      }),
+    interrupt: (terminal) => withTerminal(terminal, () => ptyWrite(terminal, "\x03")),
+    run: async (command, cwd, workspace) => (await openTerminal(cwd, workspace, command)).id,
+    close: (terminal) => withTerminal(terminal, () => closeTerminal(terminal)),
+    hasTerminal: (terminal) => store.terminal(terminal) !== undefined,
+    hasWorkspace: (workspace) => store.get(workspace) !== undefined,
+    bracketedPaste: (terminal) => terminals.get(terminal)?.bracketedPaste,
+    typingIn: (terminal) => typingLeft(terminals.get(terminal)) > 0,
     confirm: (text) =>
-      new Promise((resolve) =>
-        openCard({
+      new Promise((resolve) => {
+        const card: Card = {
           id: `confirm-${++confirmations}`,
           plugin,
           kind: "confirm",
           title: text,
           actions: [{ id: "cancelled", label: "Cancel" }, { id: "confirmed", label: "Confirm", primary: true }],
           confirm: resolve,
-        }),
-      ),
+        };
+        openCard(card);
+      }),
     confirmPending: () => cards.confirmPending(plugin),
+    pending: (id) => pluginSend(plugin, { type: "pending", id }).catch(() => {}),
     typing: () => typingRecently() || document.activeElement instanceof HTMLInputElement || diffView !== undefined || gitPanel !== undefined,
+    isAssistant: () => plugin === assistantId,
   };
 }
 
-function onCall(plugin: string, message: { id: number; action?: unknown; args?: unknown }): void {
+function onCall(plugin: string, message: { id: number; action?: unknown; args?: unknown; direct?: unknown }): void {
   const args = message.args && typeof message.args === "object" && !Array.isArray(message.args) ? (message.args as Record<string, unknown>) : {};
   const name = pluginManifests.get(plugin)?.name ?? plugin;
-  handleCall(name, { id: message.id, action: String(message.action), args }, callHost(plugin))
+  handleCall(name, { id: message.id, action: String(message.action), args, direct: message.direct === true }, callHost(plugin))
     .then((result) => pluginSend(plugin, { type: "result", ...result }))
     .catch(() => {});
 }
@@ -558,7 +605,14 @@ function cycleTerminal(delta: number): void {
 
 function onKeyDown(e: KeyboardEvent): void {
   if (e.key === "Escape") openToken++;
-  if (e.key === "Escape" && voiceSession.exit()) {
+  const confirming = (e.key === "Enter" || e.key === "Escape") && !e.isComposing && voiceSession.confirming;
+  if (confirming && (fog.focused || document.activeElement === document.body)) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) voiceSession.answer(e.key === "Enter");
+    return;
+  }
+  if (e.key === "Escape" && !e.repeat && !confirming && voiceSession.exit()) {
     e.preventDefault();
     e.stopPropagation();
     return;
@@ -686,7 +740,7 @@ homeDir()
 function restoreSession(session: SavedSession): void {
   const restored = session.workspaces.map((saved) => {
     const ws = addWorkspace(saved.name ?? undefined);
-    saved.tabs.forEach((tab) => newTerminal(ws.id, tab.cwd, tab));
+    saved.tabs.forEach((tab) => newTerminal(ws.id, tab.cwd, tab).catch(() => {}));
     return ws;
   });
   activateWorkspace(restored[0].id);

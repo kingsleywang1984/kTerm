@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { Card, CardContext, CardQueue, CardView, parseCard } from "./cards";
 
 const card = (id: string, terminal?: number, plugin = "p"): Card => ({ id, plugin, terminal, kind: "info", title: id, actions: [] });
@@ -100,4 +100,14 @@ test("primary_button_is_rightmost", () => {
   const labels = [...view.el.querySelectorAll(".plugin-card")].map((el) => [...el.querySelectorAll("button")].map((b) => b.textContent));
   expect(labels).toEqual([["Cancel", "Confirm"], ["Dismiss", "Go to terminal"]]);
   expect([...view.el.querySelectorAll("button.primary")].map((b) => b.textContent)).toEqual(["Confirm", "Go to terminal"]);
+});
+
+test("cards_settle_after_the_click_delay", () => {
+  vi.useFakeTimers();
+  const view = new CardView(document.createElement("div"), () => "", () => {});
+  view.show([confirmCard("x")]);
+  expect(view.settled).toBe(false);
+  vi.advanceTimersByTime(500);
+  expect(view.settled).toBe(true);
+  vi.useRealTimers();
 });

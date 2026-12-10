@@ -5,7 +5,7 @@
   "command": "kterm-manager",
   "args": [],
   "shortcuts": [],
-  "capabilities": ["status", "notice", "card", "assistant", "terminals.read", "terminals.control"],
+  "capabilities": ["status", "notice", "card", "assistant", "terminals.read", "terminals.control", "terminals.destroy"],
   "events": ["agent.state", "card.close"],
   "startup": true
 }

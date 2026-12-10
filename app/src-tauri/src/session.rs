@@ -27,6 +27,8 @@ pub struct SavedTab {
     pub cwd: PathBuf,
     pub command: Vec<String>,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 pub struct SessionStore {
@@ -110,7 +112,7 @@ mod tests {
     use tempfile::TempDir;
 
     fn tab(plugin: &str, cwd: &Path, program: &str) -> SavedTab {
-        SavedTab { plugin: plugin.into(), cwd: cwd.into(), command: vec![program.into(), "--resume".into(), "id".into()], title: Some("t".into()) }
+        SavedTab { plugin: plugin.into(), cwd: cwd.into(), command: vec![program.into(), "--resume".into(), "id".into()], title: Some("t".into()), key: Some("k".into()) }
     }
 
     fn session(names: &[&str], cwd: &Path) -> SavedSession {

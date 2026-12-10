@@ -4,6 +4,7 @@ export type Pin = { target: DiffTarget; label: string };
 
 export type TabInfo = {
   id: number;
+  key: string;
   manualTitle?: string;
   programTitle?: string;
   cwd?: string;
@@ -71,7 +72,7 @@ export class TabStore {
   constructor(private readonly nextId: () => number = counter()) {}
 
   add(): TabInfo {
-    const tab = { id: this.nextId() };
+    const tab = { id: this.nextId(), key: crypto.randomUUID() };
     this.tabs.push(tab);
     return tab;
   }

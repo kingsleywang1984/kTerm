@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control", "resume", "speech"];
+const CAPABILITIES: &[&str] = &["status", "notice", "insertText", "badge", "agentState", "card", "assistant", "terminals.read", "terminals.control", "terminals.destroy", "resume", "speech"];
 const RESERVED_TOPIC_PREFIXES: [&str; 3] = ["agent.", "assistant.", "card."];
 const RESERVED_IDS: &[&str] = &["plugins", "shortcuts", "reload", "send", "help", "completions", "complete", "commands"];
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
@@ -294,7 +294,8 @@ pub fn discover(search: &[(PathBuf, bool)], config: &Config) -> (Vec<Found>, Vec
 pub fn required_capability(action: &str) -> Option<&'static str> {
     match action {
         "terminals.list" | "terminals.output" => Some("terminals.read"),
-        "terminals.focus" | "terminals.open" => Some("terminals.control"),
+        "terminals.focus" | "terminals.open" | "terminals.send" | "terminals.interrupt" | "terminals.run" => Some("terminals.control"),
+        "terminals.close" => Some("terminals.destroy"),
         _ => None,
     }
 }
@@ -777,6 +778,8 @@ mod tests {
         assert!(allowed(&m, &json(r#"{"type":"call","id":1,"action":"terminals.list"}"#)));
         assert!(!allowed(&m, &json(r#"{"type":"call","id":1,"action":"terminals.focus"}"#)));
         assert!(!allowed(&m, &json(r#"{"type":"call","id":1,"action":"unknown"}"#)));
+        let control = write_plugin(root.path(), "control", &manifest_json("control", "control", &["terminals.control"]));
+        assert!(!allowed(&load_manifest(&control).unwrap(), &json(r#"{"type":"call","id":1,"action":"terminals.close"}"#)));
         let bare = write_plugin(root.path(), "bare", &manifest_json("bare", "bare", &[]));
         assert!(!allowed(&load_manifest(&bare).unwrap(), &json(r#"{"type":"call","id":1,"action":"terminals.list"}"#)));
     }
