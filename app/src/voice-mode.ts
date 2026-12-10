@@ -29,6 +29,7 @@ export class IdleTimer {
   private readonly fade: number;
   private streaming = false;
   private speaking = false;
+  private confirming = false;
   private timers: ReturnType<typeof setTimeout>[] = [];
 
   constructor(
@@ -41,7 +42,7 @@ export class IdleTimer {
 
   activity(): void {
     this.stop();
-    if (this.streaming || this.speaking) return;
+    if (this.streaming || this.speaking || this.confirming) return;
     this.timers = [setTimeout(() => this.onFade(this.fade), (this.seconds - this.fade) * 1000), setTimeout(this.onExpire, this.seconds * 1000)];
   }
 
@@ -53,6 +54,12 @@ export class IdleTimer {
 
   speech(active: boolean): void {
     this.speaking = active;
+    this.activity();
+  }
+
+  confirmation(active: boolean): void {
+    if (active === this.confirming) return;
+    this.confirming = active;
     this.activity();
   }
 
@@ -75,17 +82,25 @@ export class VoiceSession {
     private readonly send: (text: string) => void,
     private readonly restore: (terminal: number | undefined) => void,
     private readonly onMode: (active: boolean) => void,
+    private readonly pending: () => ((ok: boolean) => void) | undefined,
+    private readonly settled: () => boolean,
   ) {}
 
   get active(): boolean {
     return this.idle !== undefined;
   }
 
+  get confirming(): boolean {
+    return this.active && this.pending() !== undefined;
+  }
+
   route(text: string, settings: StartupConfig["voice"], terminal: number | undefined, source: string): boolean {
     if (!settings) return false;
     if (this.idle) {
       this.source = source;
-      if (isEnd(text, settings.endPhrases)) this.exit();
+      const ok = isEnd(text, settings.confirmPhrases) ? true : isEnd(text, settings.cancelPhrases) ? false : undefined;
+      if (ok !== undefined && this.answer(ok)) return true;
+      if (isEnd(text, settings.endPhrases) && (ok === undefined || !this.confirming)) this.exit();
       else {
         this.idle.activity();
         this.send(text);
@@ -97,6 +112,7 @@ export class VoiceSession {
     this.source = source;
     this.terminal = terminal;
     this.idle = new IdleTimer(settings.idleSeconds, (seconds) => this.fog.fade(seconds), () => this.exit());
+    this.idle.confirmation(this.pending() !== undefined);
     this.idle.activity();
     this.fog.enter();
     this.onMode(true);
@@ -110,6 +126,17 @@ export class VoiceSession {
 
   speech(active: boolean): void {
     this.idle?.speech(active);
+  }
+
+  confirmation(active: boolean): void {
+    this.idle?.confirmation(active);
+  }
+
+  answer(ok: boolean): boolean {
+    const answer = this.idle && this.settled() && this.pending();
+    if (!answer) return false;
+    answer(ok);
+    return true;
   }
 
   focus(): void {

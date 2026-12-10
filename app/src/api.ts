@@ -31,10 +31,10 @@ export type StartupConfig = {
   cli: boolean;
   permissions: Permissions;
   assistant: string | null;
-  voice: { name: string; aliases: string[]; endPhrases: string[]; idleSeconds: number } | null;
+  voice: { name: string; aliases: string[]; endPhrases: string[]; confirmPhrases: string[]; cancelPhrases: string[]; idleSeconds: number } | null;
 };
 
-export type SavedTab = { plugin: string; cwd: string; command: string[]; title: string | null };
+export type SavedTab = { plugin: string; cwd: string; command: string[]; title: string | null; key?: string };
 export type SavedSession = { version: number; workspaces: { name: string | null; tabs: SavedTab[] }[] };
 
 export const startupConfig = () => invoke<StartupConfig>("startup_config");

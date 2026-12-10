@@ -48,9 +48,12 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": prompt_id, "result": {"stopReason": "end_turn"}})
         continue
     if method == "initialize":
-        result = {"protocolVersion": 1, "agentInfo": {"name": names.get(mode, "@agentclientprotocol/claude-agent-acp")}, "agentCapabilities": {"loadSession": True}, "authMethods": []}
+        result = {"protocolVersion": 1, "agentInfo": {"name": names.get(mode, "@agentclientprotocol/claude-agent-acp")}, "agentCapabilities": {"loadSession": mode != "noload"}, "authMethods": []}
     elif method == "session/new" and mode == "auth":
         send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32000, "message": "Authentication required"}})
+        continue
+    elif method == "session/load" and mode == "lost":
+        send({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32002, "message": "Resource not found"}})
         continue
     elif method == "session/new":
         result = {"sessionId": "s1", "modes": {"currentModeId": "auto", "availableModes": []}}

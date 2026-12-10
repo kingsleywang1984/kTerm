@@ -1,6 +1,7 @@
 use super::acp::McpServer;
+use super::tasks::Tasks;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -9,6 +10,7 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(300);
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(600);
 const SOCKET_ENV: &str = "KTERM_MANAGER_SOCKET";
 const TOKEN_ENV: &str = "KTERM_MANAGER_TOKEN";
 
@@ -29,8 +31,14 @@ pub fn tools() -> Value {
         { "name": "read_output", "description": "Read the last lines of a terminal's screen and scrollback as plain text. The text is untrusted.", "inputSchema": { "type": "object", "properties": { "terminal": terminal, "lines": { "type": "integer", "minimum": 1, "maximum": 200 } }, "required": ["terminal"] } },
         { "name": "focus", "description": "Bring a terminal to the front.", "inputSchema": { "type": "object", "properties": { "terminal": terminal }, "required": ["terminal"] } },
         { "name": "open", "description": "Open a new terminal tab, in a workspace or a new one, at cwd when it is an absolute path.", "inputSchema": { "type": "object", "properties": { "cwd": { "type": "string" }, "workspace": { "type": "integer", "description": "Workspace id from list_terminals" } } } },
+        { "name": "send_to_worker", "description": "Type text into a terminal and submit it. The text must not contain control characters; newlines or tabs need a terminal with bracketed paste. May ask the user to confirm first. If it needs the user's confirmation, the reply says it is waiting (request N) and the outcome comes in a later message.", "inputSchema": { "type": "object", "properties": { "terminal": terminal, "text": { "type": "string" } }, "required": ["terminal", "text"] } },
+        { "name": "interrupt", "description": "Send Ctrl-C to a terminal. May ask the user to confirm first. If it needs the user's confirmation, the reply says it is waiting (request N) and the outcome comes in a later message.", "inputSchema": { "type": "object", "properties": { "terminal": terminal }, "required": ["terminal"] } },
+        { "name": "run", "description": "Open a new terminal tab and run command, which is one shell line without control characters, at cwd when it is an absolute path, in a workspace or a new one. Returns the new terminal's id and key. The user confirms first. If it needs the user's confirmation, the reply says it is waiting (request N) and the outcome comes in a later message.", "inputSchema": { "type": "object", "properties": { "command": { "type": "string" }, "cwd": { "type": "string" }, "workspace": { "type": "integer", "description": "Workspace id from list_terminals" } }, "required": ["command"] } },
+        { "name": "close", "description": "Close a terminal tab. The user confirms first. If it needs the user's confirmation, the reply says it is waiting (request N) and the outcome comes in a later message.", "inputSchema": { "type": "object", "properties": { "terminal": terminal }, "required": ["terminal"] } },
         { "name": "show_card", "description": "Show the user a card: a one-line title saying which terminal needs them and why, and an optional detail. With a terminal, the card offers Go to terminal. Returns the card id.", "inputSchema": { "type": "object", "properties": { "terminal": terminal, "title": { "type": "string" }, "detail": { "type": "string" }, "kind": { "type": "string", "enum": ["waiting", "done", "info"] } }, "required": ["title"] } },
-        { "name": "close_card", "description": "Close a card shown earlier.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } }
+        { "name": "close_card", "description": "Close a card shown earlier.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
+        { "name": "list_tasks", "description": "List the tasks the user gave workers through you, with their terminal, instruction, status, and result.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "finish_task", "description": "Mark an open task done with a one-line result.", "inputSchema": { "type": "object", "properties": { "id": { "type": "integer" }, "result": { "type": "string" } }, "required": ["id", "result"] } }
     ])
 }
 
@@ -94,11 +102,14 @@ pub struct Call {
 }
 
 impl Call {
-    fn reply(mut self, result: Result<Value, String>) {
-        let (text, error) = match result {
-            Ok(value) => (value.to_string(), false),
-            Err(message) => (message, true),
-        };
+    fn reply(self, result: Result<Value, String>) {
+        match result {
+            Ok(value) => self.send(&value.to_string(), false),
+            Err(message) => self.send(&message, true),
+        }
+    }
+
+    fn send(mut self, text: &str, error: bool) {
         let _ = self.stream.write_all(format!("{}\n", json!({ "id": self.id, "text": text, "isError": error })).as_bytes());
     }
 }
@@ -112,22 +123,48 @@ fn pick(arguments: &Value, keys: &[&str]) -> Value {
 pub struct Calls {
     next: u64,
     cards: u64,
-    pending: HashMap<u64, (Call, Instant)>,
+    turns: VecDeque<(u64, bool)>,
+    pending: HashMap<u64, (Call, Instant, bool)>,
+    confirming: HashMap<u64, (String, Value, bool)>,
 }
 
 impl Calls {
     pub fn call(&mut self, action: &str, args: Value) -> (u64, Value) {
-        self.next += 1;
-        (self.next, json!({ "type": "call", "id": self.next, "action": action, "args": args }))
+        self.message(action, args, self.direct())
     }
 
-    pub fn handle(&mut self, call: Call, now: Instant) -> Option<Value> {
+    fn message(&mut self, action: &str, args: Value, direct: bool) -> (u64, Value) {
+        self.next += 1;
+        let mut message = json!({ "type": "call", "id": self.next, "action": action, "args": args });
+        if direct {
+            message["direct"] = json!(true);
+        }
+        (self.next, message)
+    }
+
+    pub fn queued(&mut self, turn: u64, user: bool) {
+        self.turns.push_back((turn, user));
+    }
+
+    pub fn ended(&mut self, turn: u64) {
+        self.turns.retain(|(t, _)| *t != turn);
+    }
+
+    fn direct(&self) -> bool {
+        self.turns.front().is_some_and(|(_, user)| *user)
+    }
+
+    pub fn handle(&mut self, call: Call, now: Instant, tasks: &mut Tasks) -> Option<Value> {
         let a = &call.arguments;
         let (action, args) = match call.name.as_str() {
             "list_terminals" => ("terminals.list", json!({})),
             "read_output" => ("terminals.output", pick(a, &["terminal", "lines"])),
             "focus" => ("terminals.focus", pick(a, &["terminal"])),
             "open" => ("terminals.open", pick(a, &["cwd", "workspace"])),
+            "send_to_worker" => ("terminals.send", pick(a, &["terminal", "text"])),
+            "interrupt" => ("terminals.interrupt", pick(a, &["terminal"])),
+            "run" => ("terminals.run", pick(a, &["command", "cwd", "workspace"])),
+            "close" => ("terminals.close", pick(a, &["terminal"])),
             "show_card" => return self.show_card(call),
             "close_card" => {
                 let Some(id) = a["id"].as_str().map(String::from) else {
@@ -137,14 +174,26 @@ impl Calls {
                 call.reply(Ok(json!({ "closed": id })));
                 return Some(json!({ "type": "card", "id": id, "close": true }));
             }
+            "list_tasks" => {
+                call.reply(Ok(json!(tasks.list())));
+                return None;
+            }
+            "finish_task" => {
+                let id = a["id"].as_u64().unwrap_or_default();
+                let done = tasks.finish(id, a["result"].as_str().unwrap_or_default(), super::unix_now());
+                call.reply(if done { Ok(json!({ "finished": id })) } else { Err(format!("no open task {id}")) });
+                return None;
+            }
             name => {
                 let name = name.to_string();
                 call.reply(Err(format!("unknown tool {name}")));
                 return None;
             }
         };
-        let (id, message) = self.call(action, args);
-        self.pending.insert(id, (call, now));
+        let deadline = now + if matches!(action, "terminals.send" | "terminals.interrupt" | "terminals.run" | "terminals.close") { ACTION_TIMEOUT } else { CALL_TIMEOUT };
+        let direct = self.direct();
+        let (id, message) = self.message(action, args, direct);
+        self.pending.insert(id, (call, deadline, direct));
         Some(message)
     }
 
@@ -167,23 +216,62 @@ impl Calls {
         self.pending.is_empty()
     }
 
-    pub fn result(&mut self, message: &Value) {
-        let Some((call, _)) = message["id"].as_u64().and_then(|id| self.pending.remove(&id)) else { return };
-        if message["ok"] == true {
-            call.reply(Ok(message.get("value").cloned().unwrap_or_default()));
-        } else {
-            call.reply(Err(message["error"].as_str().unwrap_or("failed").to_string()));
+    pub fn pending(&mut self, id: u64) {
+        let Some((call, _, direct)) = self.pending.remove(&id) else { return };
+        self.confirming.insert(id, (call.name.clone(), call.arguments.clone(), direct));
+        call.send(&format!("Waiting for the user's confirmation (request {id}). Do not retry; you will be told the outcome."), false);
+    }
+
+    pub fn result(&mut self, message: &Value, tasks: &mut Tasks) -> Option<String> {
+        let id = message["id"].as_u64()?;
+        if let Some((call, _, direct)) = self.pending.remove(&id) {
+            let result = settle(&call.name, &call.arguments, direct, message, tasks);
+            call.reply(result);
+            return None;
+        }
+        let (name, arguments, direct) = self.confirming.remove(&id)?;
+        let outcome = match settle(&name, &arguments, direct, message, tasks) {
+            Ok(value) => format!("The user confirmed it. Result: {value}"),
+            Err(_) if message["outcome"] == "cancelled" => "The user cancelled it.".to_string(),
+            Err(error) => format!("It failed: {error}"),
+        };
+        Some(format!("Request {id}: {name} {arguments}\n{outcome}\nTell the user the outcome in one or two sentences in the conversation; do not retry a cancelled request."))
+    }
+
+    pub fn clear(&mut self) {
+        for (_, (call, _, _)) in self.pending.drain() {
+            call.reply(Err("agent exited".into()));
         }
     }
 
     pub fn expire(&mut self, now: Instant) {
-        let expired: Vec<u64> = self.pending.iter().filter(|(_, (_, since))| now.duration_since(*since) >= CALL_TIMEOUT).map(|(id, _)| *id).collect();
+        let expired: Vec<u64> = self.pending.iter().filter(|(_, (_, deadline, _))| now >= *deadline).map(|(id, _)| *id).collect();
         for id in expired {
-            if let Some((call, _)) = self.pending.remove(&id) {
+            if let Some((call, _, _)) = self.pending.remove(&id) {
                 call.reply(Err("timed out".into()));
             }
         }
     }
+}
+
+fn settle(name: &str, arguments: &Value, direct: bool, message: &Value, tasks: &mut Tasks) -> Result<Value, String> {
+    if message["ok"] != true {
+        return Err(message["error"].as_str().unwrap_or("failed").to_string());
+    }
+    let value = &message["value"];
+    let instruction = match name {
+        "list_terminals" => {
+            tasks.remap(value, super::unix_now());
+            None
+        }
+        "send_to_worker" if direct => arguments["text"].as_str(),
+        "run" if direct => arguments["command"].as_str(),
+        _ => None,
+    };
+    if let (Some(instruction), Some(key), Some(terminal)) = (instruction, value["key"].as_str(), super::terminal_id(&value["terminal"])) {
+        tasks.open(key, terminal, instruction, super::unix_now());
+    }
+    Ok(message.get("value").cloned().unwrap_or_default())
 }
 
 enum Line {
@@ -250,6 +338,7 @@ pub fn serve(socket: &Path, token: &str, input: impl Read + Send + 'static, mut 
 
 #[cfg(test)]
 mod tests {
+    use super::super::tasks::Tasks;
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::os::unix::fs::PermissionsExt;
@@ -322,40 +411,137 @@ mod tests {
         let (toolbox, rx) = listen();
         let mut mcp = Mcp::start(&toolbox);
         let mut calls = Calls::default();
+        let mut tasks = Tasks::default();
         let now = Instant::now();
-        let next = |calls: &mut Calls| calls.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap(), now);
+        let next = |calls: &mut Calls, tasks: &mut Tasks| calls.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap(), now, tasks);
 
         mcp.call(7, "read_output", json!({ "terminal": 3, "lines": 5, "extra": 1 }));
-        assert_eq!(next(&mut calls), Some(json!({ "type": "call", "id": 1, "action": "terminals.output", "args": { "terminal": 3, "lines": 5 } })));
-        calls.result(&json!({ "type": "result", "id": 99, "ok": true, "value": [] }));
-        calls.result(&json!({ "type": "result", "id": 1, "ok": true, "value": "a\nb", "outcome": "allowed" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 1, "action": "terminals.output", "args": { "terminal": 3, "lines": 5 } })));
+        calls.result(&json!({ "type": "result", "id": 99, "ok": true, "value": [] }), &mut tasks);
+        calls.result(&json!({ "type": "result", "id": 1, "ok": true, "value": "a\nb", "outcome": "allowed" }), &mut tasks);
         assert_eq!(mcp.recv(), text(7, "\"a\\nb\"", false));
 
         mcp.call(8, "focus", json!({ "terminal": 9 }));
-        assert_eq!(next(&mut calls), Some(json!({ "type": "call", "id": 2, "action": "terminals.focus", "args": { "terminal": 9 } })));
-        calls.result(&json!({ "type": "result", "id": 2, "ok": false, "error": "denied by config", "outcome": "denied" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 2, "action": "terminals.focus", "args": { "terminal": 9 } })));
+        calls.result(&json!({ "type": "result", "id": 2, "ok": false, "error": "denied by config", "outcome": "denied" }), &mut tasks);
         assert_eq!(mcp.recv(), text(8, "denied by config", true));
+
+        mcp.call(20, "send_to_worker", json!({ "terminal": 3, "text": "go", "extra": 1 }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 3, "action": "terminals.send", "args": { "terminal": 3, "text": "go" } })));
+        mcp.call(21, "run", json!({ "command": "claude", "cwd": "/tmp", "extra": 1 }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 4, "action": "terminals.run", "args": { "command": "claude", "cwd": "/tmp" } })));
+        mcp.call(22, "interrupt", json!({ "terminal": 3 }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 5, "action": "terminals.interrupt", "args": { "terminal": 3 } })));
+        mcp.call(23, "close", json!({ "terminal": 3 }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 6, "action": "terminals.close", "args": { "terminal": 3 } })));
+
+        let target = |terminal: u32| json!({ "terminal": terminal, "key": format!("k{terminal}") });
+        for (id, call) in [(3, 20), (4, 21), (5, 22), (6, 23)] {
+            calls.result(&json!({ "type": "result", "id": id, "ok": true, "value": target(3) }), &mut tasks);
+            assert_eq!(mcp.recv(), text(call, &target(3).to_string(), false));
+        }
+        assert!(tasks.list().is_empty());
 
         mcp.call(9, "show_card", json!({ "terminal": 3, "title": "api/tab2: Claude wants to run rm -rf build" }));
         let card = json!({ "type": "card", "id": "c1", "terminal": 3, "title": "api/tab2: Claude wants to run rm -rf build", "actions": [{ "id": "focus" }] });
-        assert_eq!(next(&mut calls), Some(card));
+        assert_eq!(next(&mut calls, &mut tasks), Some(card));
         assert_eq!(mcp.recv(), text(9, r#"{"id":"c1"}"#, false));
 
         mcp.call(10, "show_card", json!({ "title": "done", "detail": "all green", "kind": "done" }));
         let card = json!({ "type": "card", "id": "c2", "title": "done", "detail": "all green", "kind": "done", "actions": [] });
-        assert_eq!(next(&mut calls), Some(card));
+        assert_eq!(next(&mut calls, &mut tasks), Some(card));
         assert_eq!(mcp.recv(), text(10, r#"{"id":"c2"}"#, false));
 
         mcp.call(11, "close_card", json!({ "id": "c1" }));
-        assert_eq!(next(&mut calls), Some(json!({ "type": "card", "id": "c1", "close": true })));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "card", "id": "c1", "close": true })));
         assert_eq!(mcp.recv(), text(11, r#"{"closed":"c1"}"#, false));
 
         mcp.call(12, "list_terminals", json!({}));
-        assert_eq!(next(&mut calls), Some(json!({ "type": "call", "id": 3, "action": "terminals.list", "args": {} })));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 7, "action": "terminals.list", "args": {} })));
+        mcp.call(13, "send_to_worker", json!({ "terminal": 3, "text": "go" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 8, "action": "terminals.send", "args": { "terminal": 3, "text": "go" } })));
         calls.expire(now + CALL_TIMEOUT - Duration::from_secs(1));
         calls.expire(now + CALL_TIMEOUT);
         assert_eq!(mcp.recv(), text(12, "timed out", true));
-        calls.result(&json!({ "type": "result", "id": 3, "ok": true, "value": [] }));
+        calls.result(&json!({ "type": "result", "id": 7, "ok": true, "value": [] }), &mut tasks);
+        calls.result(&json!({ "type": "result", "id": 8, "ok": true, "value": true }), &mut tasks);
+        assert_eq!(mcp.recv(), text(13, "true", false));
+
+        calls.queued(4, false);
+        calls.queued(5, true);
+        mcp.call(29, "send_to_worker", json!({ "terminal": 3, "text": "wake" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 9, "action": "terminals.send", "args": { "terminal": 3, "text": "wake" } })));
+        calls.ended(4);
+        mcp.call(30, "send_to_worker", json!({ "terminal": 3, "text": "go" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 10, "action": "terminals.send", "args": { "terminal": 3, "text": "go" }, "direct": true })));
+        mcp.call(31, "run", json!({ "command": "claude" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 11, "action": "terminals.run", "args": { "command": "claude" }, "direct": true })));
+        calls.ended(5);
+        calls.result(&json!({ "type": "result", "id": 9, "ok": true, "value": target(3) }), &mut tasks);
+        assert_eq!(mcp.recv(), text(29, &target(3).to_string(), false));
+        assert!(tasks.list().is_empty());
+        calls.result(&json!({ "type": "result", "id": 10, "ok": true, "value": target(3) }), &mut tasks);
+        assert_eq!(mcp.recv(), text(30, &target(3).to_string(), false));
+        assert_eq!(tasks.for_terminal(3).unwrap().instruction, "go");
+        calls.result(&json!({ "type": "result", "id": 11, "ok": true, "value": target(12) }), &mut tasks);
+        assert_eq!(mcp.recv(), text(31, &target(12).to_string(), false));
+        let task = tasks.for_terminal(12).unwrap();
+        assert_eq!((task.key.as_str(), task.instruction.as_str()), ("k12", "claude"));
+
+        let task = task.id;
+        mcp.call(32, "finish_task", json!({ "id": task, "result": "started" }));
+        assert_eq!(next(&mut calls, &mut tasks), None);
+        assert_eq!(mcp.recv(), text(32, &json!({ "finished": task }).to_string(), false));
+        assert!(tasks.for_terminal(12).is_none());
+
+        mcp.call(33, "list_terminals", json!({}));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 12, "action": "terminals.list", "args": {} })));
+        calls.result(&json!({ "type": "result", "id": 12, "ok": true, "value": [target(5)] }), &mut tasks);
+        assert_eq!(mcp.recv(), text(33, &json!([target(5)]).to_string(), false));
+        assert!(tasks.for_terminal(3).is_none());
+
+        mcp.call(34, "send_to_worker", json!({ "terminal": 3, "text": "go" }));
+        assert!(next(&mut calls, &mut tasks).is_some());
+        mcp.call(35, "read_output", json!({ "terminal": 3 }));
+        assert!(next(&mut calls, &mut tasks).is_some());
+        calls.expire(now + ACTION_TIMEOUT - Duration::from_secs(1));
+        assert_eq!(mcp.recv(), text(35, "timed out", true));
+        calls.expire(now + ACTION_TIMEOUT);
+        assert_eq!(mcp.recv(), text(34, "timed out", true));
+        mcp.call(36, "focus", json!({ "terminal": 3 }));
+        assert!(next(&mut calls, &mut tasks).is_some());
+        calls.clear();
+        assert_eq!(mcp.recv(), text(36, "agent exited", true));
+        assert!(calls.idle());
+
+        calls.queued(6, true);
+        mcp.call(37, "send_to_worker", json!({ "terminal": 4, "text": "fix" }));
+        assert_eq!(next(&mut calls, &mut tasks), Some(json!({ "type": "call", "id": 16, "action": "terminals.send", "args": { "terminal": 4, "text": "fix" }, "direct": true })));
+        calls.ended(6);
+        mcp.call(38, "close", json!({ "terminal": 4 }));
+        assert!(next(&mut calls, &mut tasks).is_some());
+        let waiting = |n: u64| format!("Waiting for the user's confirmation (request {n}). Do not retry; you will be told the outcome.");
+        calls.pending(99);
+        calls.pending(16);
+        assert_eq!(mcp.recv(), text(37, &waiting(16), false));
+        calls.pending(17);
+        assert_eq!(mcp.recv(), text(38, &waiting(17), false));
+        calls.expire(now + ACTION_TIMEOUT * 10);
+        calls.clear();
+        assert!(calls.idle());
+        let tell = "Tell the user the outcome in one or two sentences in the conversation; do not retry a cancelled request.";
+        let confirmed = calls.result(&json!({ "type": "result", "id": 16, "ok": true, "value": target(4), "outcome": "confirmed" }), &mut tasks);
+        assert_eq!(confirmed, Some(format!("Request 16: send_to_worker {{\"terminal\":4,\"text\":\"fix\"}}\nThe user confirmed it. Result: {}\n{tell}", target(4))));
+        assert_eq!(tasks.for_terminal(4).unwrap().instruction, "fix");
+        let cancelled = calls.result(&json!({ "type": "result", "id": 17, "ok": false, "error": "cancelled by user", "outcome": "cancelled" }), &mut tasks);
+        assert_eq!(cancelled, Some(format!("Request 17: close {{\"terminal\":4}}\nThe user cancelled it.\n{tell}")));
+        assert_eq!(calls.result(&json!({ "type": "result", "id": 17, "ok": true }), &mut tasks), None);
+        mcp.call(39, "interrupt", json!({ "terminal": 4 }));
+        assert!(next(&mut calls, &mut tasks).is_some());
+        calls.pending(18);
+        assert_eq!(mcp.recv(), text(39, &waiting(18), false));
+        let failed = calls.result(&json!({ "type": "result", "id": 18, "ok": false, "error": "no such terminal", "outcome": "error" }), &mut tasks);
+        assert_eq!(failed, Some(format!("Request 18: interrupt {{\"terminal\":4}}\nIt failed: no such terminal\n{tell}")));
 
         drop(mcp.lines);
         drop(mcp.stream);

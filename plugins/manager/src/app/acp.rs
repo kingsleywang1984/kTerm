@@ -148,8 +148,9 @@ impl Session {
     pub fn start(
         command: &[String],
         cwd: &Path,
+        role: &str,
         toolbox: McpServer,
-        resume: Option<String>,
+        resume: Option<&str>,
         on_event: impl Fn(Event) + Send + 'static,
     ) -> Result<Session, StartError> {
         let (program, args) = command.split_first().ok_or(StartError::NotFound)?;
@@ -179,15 +180,17 @@ impl Session {
         let profile = profile_for(name).ok_or_else(|| StartError::Unsupported(name.into()))?;
         session.load = init["agentCapabilities"]["loadSession"] == true;
         let mut meta = profile.meta;
-        if let Ok(instructions) = std::fs::read_to_string(cwd.join(profile.instructions)) {
-            meta["systemPrompt"] = json!({ "append": instructions });
-        }
-        let mut params = json!({ "cwd": cwd, "mcpServers": [toolbox.to_json()], "_meta": meta });
-        let created = match resume.filter(|_| session.load) {
-            Some(id) => {
-                params["sessionId"] = json!(id);
-                session.connection.request("session/load", params).map(|_| id)
-            }
+        let user = std::fs::read_to_string(cwd.join(profile.instructions)).unwrap_or_default();
+        let append = if user.trim().is_empty() { role.to_string() } else { format!("{}\n\n{user}", role.trim_end()) };
+        meta["systemPrompt"] = json!({ "append": append });
+        let params = json!({ "cwd": cwd, "mcpServers": [toolbox.to_json()], "_meta": meta });
+        let loaded = resume.filter(|_| session.load).and_then(|id| {
+            let mut load = params.clone();
+            load["sessionId"] = json!(id);
+            session.connection.request("session/load", load).ok().map(|_| id.to_string())
+        });
+        let created = match loaded {
+            Some(id) => Ok(id),
             None => session.connection.request("session/new", params).map(|r| r["sessionId"].as_str().unwrap_or_default().into()),
         };
         session.id = created.map_err(|e| match e["code"].as_i64() {
@@ -204,6 +207,10 @@ impl Session {
         let prompt = json!([{ "type": "text", "text": text }]);
         self.connection.send(json!({ "jsonrpc": "2.0", "id": id, "method": "session/prompt", "params": { "sessionId": self.id, "prompt": prompt } }));
         id
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
     }
 
     pub fn resume_id(&self) -> Option<String> {
@@ -257,7 +264,7 @@ mod tests {
     fn start(mode: &str) -> (Result<Session, StartError>, Receiver<Event>, std::path::PathBuf) {
         let (command, log) = fake(mode);
         let (tx, rx) = channel();
-        let session = Session::start(&command, log.parent().unwrap(), toolbox(), None, move |e| {
+        let session = Session::start(&command, log.parent().unwrap(), "built-in", toolbox(), None, move |e| {
             let _ = tx.send(e);
         });
         (session, rx, log)
@@ -294,13 +301,21 @@ mod tests {
         assert_eq!(new["params"]["mcpServers"], json!([{"name":"kterm","command":"/bin/kterm-manager","args":["mcp"],"env":[{"name":"KTERM_MANAGER_TOKEN","value":"t"}]}]));
         assert_eq!(
             new["params"]["_meta"],
-            json!({"claudeCode":{"options":{"settingSources":[],"tools":["Read","Glob","Grep"],"strictMcpConfig":true}},"systemPrompt":{"append":"role text"}})
+            json!({"claudeCode":{"options":{"settingSources":[],"tools":["Read","Glob","Grep"],"strictMcpConfig":true}},"systemPrompt":{"append":"built-in\n\nrole text"}})
         );
         assert_eq!(sent(&log, "session/set_mode")["params"], json!({"sessionId":"s1","modeId":"default"}));
         let turn = session.prompt("hi");
         assert_eq!(recv(&rx), Event::Chunk { turn, text: "hello".into() });
         assert_eq!(recv(&rx), Event::Done { turn });
         assert_eq!(sent(&log, "session/prompt")["params"], json!({"sessionId":"s1","prompt":[{"type":"text","text":"hi"}]}));
+    }
+
+    #[test]
+    fn built_in_role_alone_when_user_file_is_blank() {
+        let (command, log) = fake("blank");
+        std::fs::write(log.parent().unwrap().join("CLAUDE.md"), " \n").unwrap();
+        Session::start(&command, log.parent().unwrap(), "built-in", toolbox(), None, |_| {}).unwrap();
+        assert_eq!(sent(&log, "session/new")["params"]["_meta"]["systemPrompt"], json!({"append":"built-in"}));
     }
 
     #[test]
@@ -317,7 +332,7 @@ mod tests {
 
     #[test]
     fn missing_command_reports_not_found() {
-        let result = Session::start(&["/nonexistent/acp-agent".into()], Path::new("/tmp"), toolbox(), None, |_| {});
+        let result = Session::start(&["/nonexistent/acp-agent".into()], Path::new("/tmp"), "built-in", toolbox(), None, |_| {});
         assert_eq!(result.err(), Some(StartError::NotFound));
     }
 
@@ -336,10 +351,17 @@ mod tests {
         let resume = session.resume_id();
         assert_eq!(resume, Some("s1".into()));
         let (command, log) = fake("resume");
-        let _resumed = Session::start(&command, log.parent().unwrap(), toolbox(), resume, |_| {}).unwrap();
+        let _resumed = Session::start(&command, log.parent().unwrap(), "built-in", toolbox(), resume.as_deref(), |_| {}).unwrap();
         let load = sent(&log, "session/load")["params"].clone();
         assert_eq!(load["sessionId"], "s1");
-        assert_eq!(load["_meta"]["systemPrompt"], json!({"append":"role text"}));
+        assert_eq!(load["_meta"]["systemPrompt"], json!({"append":"built-in\n\nrole text"}));
+        let (command, log) = fake("lost");
+        let fresh = Session::start(&command, log.parent().unwrap(), "built-in", toolbox(), Some("gone"), |_| {}).unwrap();
+        assert_eq!(sent(&log, "session/load")["params"]["sessionId"], "gone");
+        assert!(sent(&log, "session/new")["params"].get("sessionId").is_none());
+        assert_eq!(fresh.id(), "s1");
+        let (command, log) = fake("noload");
+        assert_eq!(Session::start(&command, log.parent().unwrap(), "built-in", toolbox(), Some("s1"), |_| {}).unwrap().resume_id(), None);
         let mut restarts = Restarts::default();
         let t0 = Instant::now();
         assert!(restarts.allow(t0, true));

@@ -243,6 +243,8 @@ struct VoiceSettings {
     name: String,
     aliases: Vec<String>,
     end_phrases: Vec<String>,
+    confirm_phrases: Vec<String>,
+    cancel_phrases: Vec<String>,
     idle_seconds: u64,
 }
 
@@ -251,6 +253,7 @@ fn voice_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Voic
     let str_or = |key: &str, default: &str| field(key).and_then(|v| v.as_str()).unwrap_or(default).to_string();
     let strings = |key: &str| field(key).and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect::<Vec<_>>());
     let u64_or = |key: &str, default: u64| field(key).and_then(|v| v.as_u64()).unwrap_or(default);
+    let phrases = |key: &str, default: [&str; 3]| strings(key).filter(|p| !p.is_empty()).unwrap_or_else(|| default.map(String::from).to_vec());
     VoiceSettings {
         name: str_or("name", "KT"),
         aliases: strings("aliases").unwrap_or_default(),
@@ -258,19 +261,33 @@ fn voice_settings(settings: &serde_json::Map<String, serde_json::Value>) -> Voic
             .filter(|p| !p.is_empty())
             .or_else(|| field("endPhrase").and_then(|v| v.as_str()).map(|p| vec![p.to_string()]))
             .unwrap_or_else(|| ["thanks", "thank you", "谢谢"].map(String::from).to_vec()),
+        confirm_phrases: phrases("confirmPhrases", ["确认", "confirm", "yes"]),
+        cancel_phrases: phrases("cancelPhrases", ["取消", "cancel", "no"]),
         idle_seconds: u64_or("idleSeconds", 180).clamp(10, 86400),
     }
 }
 
-const DEFAULT_PERMISSIONS: [(&str, &str); 4] = [("terminals.list", "allow"), ("terminals.output", "allow"), ("terminals.focus", "allow"), ("terminals.open", "allow")];
+const LEVELS: [&str; 4] = ["allow", "direct", "ask", "deny"];
+
+const DEFAULT_PERMISSIONS: [(&str, &str, &str); 8] = [
+    ("terminals.list", "allow", "allow"),
+    ("terminals.output", "allow", "allow"),
+    ("terminals.focus", "allow", "allow"),
+    ("terminals.open", "allow", "allow"),
+    ("terminals.send", "direct", "allow"),
+    ("terminals.interrupt", "direct", "allow"),
+    ("terminals.run", "ask", "allow"),
+    ("terminals.close", "ask", "ask"),
+];
 
 fn plugin_permissions(settings: &serde_json::Map<String, serde_json::Value>) -> BTreeMap<&'static str, &'static str> {
     let overrides = settings.get("permissions");
     DEFAULT_PERMISSIONS
         .into_iter()
-        .map(|(action, default)| {
+        .map(|(action, default, max)| {
             let level = overrides.and_then(|o| o.get(action)).and_then(|v| v.as_str());
-            (action, ["allow", "ask", "deny"].into_iter().find(|l| Some(*l) == level).unwrap_or(default))
+            let resolved = LEVELS.into_iter().find(|l| Some(*l) == level).unwrap_or(default);
+            (action, LEVELS.into_iter().rev().find(|l| *l == resolved || *l == max).unwrap_or(resolved))
         })
         .collect()
 }
@@ -848,10 +865,14 @@ mod tests {
         assert!(default.aliases.is_empty());
         assert_eq!(default.end_phrases, ["thanks", "thank you", "谢谢"]);
         assert_eq!(default.idle_seconds, 180);
+        assert_eq!(default.confirm_phrases, ["确认", "confirm", "yes"]);
+        assert_eq!(default.cancel_phrases, ["取消", "cancel", "no"]);
         let partial = voice_settings(&settings(serde_json::json!({ "voice": { "name": "Jarvis", "aliases": ["jar"] } })));
         assert_eq!((partial.name.as_str(), partial.aliases, partial.end_phrases.len()), ("Jarvis", vec!["jar".to_string()], 3));
-        let list = voice_settings(&settings(serde_json::json!({ "voice": { "endPhrases": ["bye", 5], "endPhrase": "old" } })));
+        let list = voice_settings(&settings(serde_json::json!({ "voice": { "endPhrases": ["bye", 5], "endPhrase": "old", "confirmPhrases": ["ok"], "cancelPhrases": [] } })));
         assert_eq!(list.end_phrases, ["bye"]);
+        assert_eq!(list.confirm_phrases, ["ok"]);
+        assert_eq!(list.cancel_phrases.len(), 3);
         let legacy = voice_settings(&settings(serde_json::json!({ "voice": { "endPhrase": "old" } })));
         assert_eq!(legacy.end_phrases, ["old"]);
         let wrong = voice_settings(&settings(serde_json::json!({ "voice": { "name": 5, "aliases": "x", "endPhrase": [], "idleSeconds": "9" } })));
@@ -962,9 +983,14 @@ mod tests {
     fn permissions_default_and_override() {
         let settings = serde_json::json!({"permissions": {"terminals.focus": "ask", "terminals.open": "bogus", "terminals.close": "allow"}});
         let levels = plugin_permissions(settings.as_object().unwrap());
-        assert_eq!(levels.len(), 4);
+        assert_eq!(levels.len(), 8);
         assert_eq!((levels["terminals.list"], levels["terminals.output"]), ("allow", "allow"));
         assert_eq!((levels["terminals.focus"], levels["terminals.open"]), ("ask", "allow"));
+        assert_eq!(levels["terminals.close"], "ask");
+        assert_eq!((levels["terminals.send"], levels["terminals.interrupt"], levels["terminals.run"]), ("direct", "direct", "ask"));
+        let direct = serde_json::json!({"permissions": {"terminals.close": "direct", "terminals.run": "direct"}});
+        let levels = plugin_permissions(direct.as_object().unwrap());
+        assert_eq!((levels["terminals.close"], levels["terminals.run"]), ("ask", "direct"));
     }
 
     #[test]

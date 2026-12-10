@@ -8,7 +8,7 @@
   "shortcuts": [],
   "capabilities": ["status", "notice", "agentState", "resume"],
   "resume": ["claude"],
-  "events": ["claude.stop", "claude.notification", "claude.userPromptSubmit", "claude.postToolUse", "claude.sessionEnd", "claude.sessionStart"],
+  "events": ["claude.stop", "claude.notification", "claude.userPromptSubmit", "claude.postToolUse", "claude.sessionEnd", "claude.sessionStart", "claude.statusline"],
   "startup": true,
   "commands": [
     { "name": "setup", "description": "Connect Claude Code to kTerm (keeps your own status line)" },

@@ -12,6 +12,8 @@ Connects Claude Code to kTerm, once, for every Claude plugin ([claude-usage](../
 | `UserPromptSubmit` hook | `claude.userPromptSubmit` (no payload: your prompt text is not forwarded) |
 | `PostToolUse` hook | `claude.postToolUse` (no payload: only that a tool ran) |
 
+It also reports each terminal's Claude state to kTerm (`busy`, `idle`, `waiting`): a session counts as `idle` as soon as its status line or `SessionStart` is seen, so kTerm knows a terminal runs Claude even before it does any work.
+
 ## Enable
 
 Enabling a Claude feature plugin enables this one too (`kterm plugins enable claude-attention`). At launch it checks your setup:
